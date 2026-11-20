@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.spec
+
+# 运行时本地数据（含私钥、配对设备、收到的文件与调试日志）
+本机设置/
+收到的文件/
+旧备份/
+调试日志.log
+*.pem
+cloudflared*.exe
+bvb_*.py
