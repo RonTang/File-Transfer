@@ -44,6 +44,12 @@
 
 ## 快速开始
 
+### 方式一：直接下载 Windows 独立版（推荐）
+
+前往 [Releases](https://github.com/bvb6417/lan-drop/releases) 页面下载 `lan-drop-v1.0.0-windows-x64.exe`（约 23.2 MB），内置运行环境，下载后双击即可直接运行，无需安装 Python。
+
+### 方式二：源码运行
+
 需要 Python 3.10+（推荐 Windows 10/11）：
 
 ```powershell
