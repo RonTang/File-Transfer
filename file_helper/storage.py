@@ -4,7 +4,6 @@ import bisect
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-import datetime
 import hashlib
 import os
 from pathlib import Path
@@ -33,21 +32,17 @@ from .config import (
     NO,
     READY,
     WAIT,
-    ec,
     encode_json,
-    hashes,
     is_image_name,
-    NameOID,
-    serialization,
     should_try_compress,
-    x509,
 )
+from .mini_crypto import generate_private_key, load_pem_private_key, pem_block, self_signed_certificate
 
 SIDE_FLAG = 1 << 31
 
 
 def public_bytes(key):
-    return key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return key.public_bytes()
 
 
 def device_id(key):
@@ -68,6 +63,87 @@ def check_component(name):
         )
     ):
         raise ValueError("含有无法在接收端还原的文件名")
+
+
+def _utf16_length(value):
+    return len(value.encode("utf-16-le")) // 2
+
+
+def _truncate_utf16(value, limit):
+    result = []
+    used = 0
+    for char in value:
+        width = 2 if ord(char) > 0xFFFF else 1
+        if used + width > limit:
+            break
+        result.append(char)
+        used += width
+    return "".join(result)
+
+
+def _safe_component(name):
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(" .")
+    if not name:
+        name = "_"
+    stem, suffix = os.path.splitext(name)
+    suffix_units = _utf16_length(suffix)
+    if suffix and suffix_units < 128:
+        name = _truncate_utf16(stem, 255 - suffix_units) + suffix
+    else:
+        name = _truncate_utf16(name, 255)
+    if re.fullmatch(
+        r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[1-9¹²³])",
+        name.split(".")[0].rstrip(),
+        re.I,
+    ):
+        name = "_" + name
+    return name
+
+
+def normalize_manifest(rows):
+    if not isinstance(rows, list) or not 0 < len(rows) <= MAX_ENTRIES:
+        raise ValueError("文件清单无效")
+    normalized = []
+    translated = {}
+    directories = set()
+    used = set()
+    for entry in rows:
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise ValueError("文件条目无效")
+        relative, size = entry
+        if not isinstance(relative, str) or len(relative) > 32767:
+            raise ValueError("目录路径无效")
+        if size is not None and (type(size) is not int or not 0 <= size < 2**63):
+            raise ValueError("文件大小无效")
+        original = relative
+        if original in translated:
+            if size is None and original in directories:
+                continue
+            if size is None or original in directories:
+                raise ValueError("同一路径不能同时是文件和目录")
+        parent_original, _, _ = original.rpartition("/")
+        if parent_original:
+            if parent_original not in directories:
+                raise ValueError("文件清单缺少目录")
+            parent = translated[parent_original]
+        else:
+            parent = ""
+        safe_name = _safe_component(relative.rsplit("/", 1)[-1])
+        candidate = parent + "/" + safe_name if parent else safe_name
+        number = 1
+        while candidate.casefold() in used:
+            number += 1
+            stem, suffix = os.path.splitext(safe_name)
+            tag = f" ({number})"
+            candidate_stem = _truncate_utf16(stem, 255 - _utf16_length(tag) - _utf16_length(suffix))
+            renamed = candidate_stem + tag + suffix
+            candidate = parent + "/" + renamed if parent else renamed
+        translated[original] = candidate
+        used.add(candidate.casefold())
+        if size is None:
+            directories.add(original)
+        normalized.append([candidate, size])
+    return normalized
 
 
 def scan_roots(paths, check=None):
@@ -93,15 +169,15 @@ def scan_roots(paths, check=None):
             for child in sorted(path.iterdir(), key=lambda p: p.name.casefold()):
                 visit(child, relative + (child.name,))
 
-    for path in paths:
-        name = path.name
+    for root_path in paths:
+        name = root_path.name
         check_component(name)
         count = 1
         while name.casefold() in used:
             count += 1
-            name = f"{path.stem} ({count}){path.suffix}"
+            name = f"{root_path.stem} ({count}){root_path.suffix}"
         used.add(name.casefold())
-        visit(path, (name,))
+        visit(root_path, (name,))
     return entries, sources
 
 
@@ -151,24 +227,9 @@ class Identity:
         directory.mkdir(exist_ok=True)
         pem = directory / "本机身份.pem"
         if not pem.exists():
-            key = ec.generate_private_key(ec.SECP256R1())
-            subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "LAN File Transfer")])
-            now = datetime.datetime.now(datetime.timezone.utc)
-            cert = (
-                x509.CertificateBuilder()
-                .subject_name(subject)
-                .issuer_name(subject)
-                .public_key(key.public_key())
-                .serial_number(x509.random_serial_number())
-                .not_valid_before(now - datetime.timedelta(days=1))
-                .not_valid_after(now + datetime.timedelta(days=3650))
-                .sign(key, hashes.SHA256())
-            )
-            blob = key.private_bytes(
-                serialization.Encoding.PEM,
-                serialization.PrivateFormat.PKCS8,
-                serialization.NoEncryption(),
-            ) + cert.public_bytes(serialization.Encoding.PEM)
+            key = generate_private_key()
+            cert = self_signed_certificate(key, "LAN File Transfer", 3650)
+            blob = key.private_pem() + pem_block(cert, "CERTIFICATE")
             with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
                 tmp.write(blob)
                 temp = Path(tmp.name)
@@ -185,7 +246,7 @@ class Identity:
                         pass
             finally:
                 temp.unlink(missing_ok=True)
-        self.key = serialization.load_pem_private_key(pem.read_bytes(), password=None)
+        self.key = load_pem_private_key(pem.read_bytes())
         self.id = device_id(self.key.public_key())
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(str(pem))
@@ -332,6 +393,7 @@ class ChunkFileWriter:
             self.handles.clear()
 
 
+# noinspection PyClassHasNoInit
 @dataclass
 class Item:
     peer: str
@@ -344,10 +406,11 @@ class Item:
     count: int = 0
     digest: str = ""
     mode: str = ""
-    path: object = None
+    path: Path | None = None
     rows: list = field(default_factory=list)
     sources: list = field(default_factory=list)
     done: int = 0
+    progress_floor: int = 0
     error: str = ""
     created: float = field(default_factory=time.monotonic)
     created_wall: float = field(default_factory=time.time)
@@ -369,6 +432,7 @@ class Item:
     web_writer: object = field(default=None, repr=False)
     web_temp: object = field(default=None, repr=False)
     web_chunks: set = field(default_factory=set, repr=False)
+    web_partial: dict = field(default_factory=dict, repr=False)
     web_chunk_size: int = 0
     rtc_chunk_seq: int = -1
     rtc_chunk_data: bytearray = field(default_factory=bytearray, repr=False)
@@ -431,6 +495,10 @@ class Item:
             since, before = self.samples[0]
         return int(max(0, self.transferred - before) / max(0.001, now - since))
 
+    def show_done(self):
+        self.progress_floor = max(self.done, self.progress_floor)
+        return self.progress_floor
+
     def summary(self):
         return dict(
             id=self.id,
@@ -446,7 +514,7 @@ class Item:
             self.summary(),
             outgoing=self.outgoing,
             state=self.state,
-            done=self.done,
+            done=self.show_done(),
             error=self.error,
             speed=self.speed(),
             clip=self.clip_kind,
@@ -486,12 +554,14 @@ class Transfers:
                 raise ValueError("项目状态已改变，请刷新后重试")
             job.state = state
 
-    def cleanup_web(self, job):
+    @staticmethod
+    def cleanup_web(job):
         writer = job.web_writer
         temp = job.web_temp
         job.web_writer = None
         job.web_temp = None
         job.web_chunks.clear()
+        job.web_partial.clear()
         job.rtc_chunk_data.clear()
         job.web_chunk_size = 0
         if writer is not None:
@@ -511,6 +581,7 @@ class Transfers:
             if job.outgoing or job.state in (DONE, NO, CANCEL):
                 return
             self.cleanup_web(job)
+            job.progress_floor = max(job.progress_floor, job.done)
             job.done = 0
             job.transferred = 0
             job.started = 0.0
@@ -547,6 +618,7 @@ class Transfers:
                 raise ValueError("上传状态已改变")
             if not 0 <= offset < job.total or len(data) != min(width, job.total - offset):
                 raise ValueError("分片范围与清单不一致")
+            partial = job.web_partial.pop(seq, 0)
             if seq not in job.web_chunks:
                 try:
                     job.web_writer.write_at(offset, data)
@@ -554,7 +626,7 @@ class Transfers:
                     self.fail(job, exc)
                     raise
                 job.web_chunks.add(seq)
-                job.done += len(data)
+                job.done += len(data) - partial if streamed else len(data)
                 if not streamed:
                     job.advance(len(data))
 
@@ -732,10 +804,10 @@ class Transfers:
         job.start_meter()
         pending = bytearray()
 
-        def emit(block):
-            write(block)
-            job.done += len(block)
-            job.advance(len(block))
+        def emit(output_block):
+            write(output_block)
+            job.done += len(output_block)
+            job.advance(len(output_block))
 
         for (name, size), path in zip(job.rows, job.sources):
             job.check()

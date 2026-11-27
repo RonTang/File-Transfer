@@ -22,7 +22,6 @@ import time
 from urllib.parse import urlsplit
 
 from .config import (
-    AESGCM,
     BUSY,
     CANCEL,
     CHUNK_SIZE,
@@ -31,7 +30,6 @@ from .config import (
     DISCOVERY_PORT,
     DONE,
     FAIL,
-    InvalidSignature,
     MAX_METADATA,
     NO,
     PACKED,
@@ -47,19 +45,21 @@ from .config import (
     compress_chunk,
     decompress_chunk,
     dlog,
-    ec,
     encode_json,
-    hashes,
     local_addresses,
     read_exact,
     read_message,
     read_packet,
-    serialization,
     should_try_compress,
     tune_peer_socket,
     tune_socket,
     write_packet,
-    x509,
+)
+from .mini_crypto import (
+    AESGCM,
+    InvalidSignature,
+    certificate_public_key,
+    load_der_public_key,
 )
 from .storage import BlockReader, BlockWriter, Identity, Item, device_id, public_bytes
 from .win_utils import close_radio, open_radio, radio_endpoints, wifi_macs
@@ -73,6 +73,19 @@ STUN_SERVERS = (
     ("stun.chat.bilibili.com", 3478),
     ("stun.l.google.com", 19302),
 )
+
+
+@contextmanager
+def _socket_timeout(sock, timeout):
+    previous = sock.gettimeout()
+    sock.settimeout(timeout)
+    try:
+        yield
+    finally:
+        try:
+            sock.settimeout(previous)
+        except OSError:
+            pass
 
 
 def stun_discover(sock, timeout=0.80):
@@ -95,9 +108,7 @@ def stun_discover(sock, timeout=0.80):
         except OSError:
             pass
     deadline = time.monotonic() + timeout
-    old_to = sock.gettimeout()
-    sock.settimeout(0.12)
-    try:
+    with _socket_timeout(sock, 0.12):
         while time.monotonic() < deadline:
             try:
                 pkt, _ = sock.recvfrom(2048)
@@ -119,11 +130,6 @@ def stun_discover(sock, timeout=0.80):
                 if atype == 0x0001 and len(aval) >= 8 and aval[1] == 1:
                     port, ip_int = struct.unpack_from("!HI", aval, 2)
                     return socket.inet_ntoa(struct.pack("!I", ip_int)), port
-    finally:
-        try:
-            sock.settimeout(old_to)
-        except OSError:
-            pass
     return None
 
 
@@ -309,6 +315,8 @@ class NearbyLane:
 
 class ParallelSendSession:
     """Streams linear chunks from disk across N parallel TLS connections."""
+    job: Item
+
     def __init__(self, job, ticket, lanes, chunk_size=CHUNK_SIZE, *, receipts=False):
         self.job = job
         self.ticket = ticket
@@ -642,12 +650,13 @@ class ParallelRecvSession:
             raise ConnectionError("并行接收不完整")
 
 
+# noinspection PyClassHasNoInit
 class UdpTurbo:
     """Reliable AES-128-GCM encrypted UDP transport with AIMD cwnd & SACK sliding window."""
     DATA, SACK, HELLO, HELLO_ACK, DONE_PKT, DONE_ACK = 1, 2, 3, 4, 5, 6
 
     @staticmethod
-    def _socket():
+    def create_socket():
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
             try:
@@ -682,7 +691,7 @@ class UdpTurbo:
     @staticmethod
     def _norm_targets(target, extra_cands=None):
         out = []
-        if isinstance(target, (list, tuple)) and len(target) == 2 and isinstance(target[0], str):
+        if target is not None and isinstance(target, (list, tuple)) and len(target) == 2 and isinstance(target[0], str):
             out.append((target[0], int(target[1])))
         for row in (extra_cands or ()):
             if isinstance(row, (list, tuple)) and len(row) == 2:
@@ -708,7 +717,7 @@ class UdpTurbo:
         nonce = struct.pack("!III", sid, seq, ptype)
         try:
             plain = aead.decrypt(nonce, pkt[9:], hdr)
-        except Exception:
+        except ValueError:
             return None
         return ptype, seq, plain
 
@@ -787,7 +796,7 @@ class UdpTurbo:
             is_pub = False
         job.route_note = f"UDP 打洞直连 ({target[0]})" if is_pub else "UDP 加密高速"
         total_pkts = (job.total + UDP_PAYLOAD - 1) // UDP_PAYLOAD if job.total else 0
-        inflight = {}
+        inflight: dict[int, list] = {}
         base_seq = 0
         next_seq = 0
         max_acked = -1
@@ -795,7 +804,7 @@ class UdpTurbo:
         ack_ev = threading.Event()
         done_ack = threading.Event()
         stop = threading.Event()
-        err = [None]
+        err: list[OSError | None] = [None]
         srtt = [0.02]
         cwnd = [256.0]
 
@@ -804,7 +813,7 @@ class UdpTurbo:
             sock.settimeout(0.05)
             while not stop.is_set() and not done_ack.is_set():
                 try:
-                    pkt, _ = sock.recvfrom(2048)
+                    ack_packet, _ = sock.recvfrom(2048)
                 except socket.timeout:
                     continue
                 except OSError as exc:
@@ -812,7 +821,7 @@ class UdpTurbo:
                         err[0] = exc
                         ack_ev.set()
                     return
-                parsed = cls._open(aead, pkt, sid)
+                parsed = cls._open(aead, ack_packet, sid)
                 if not parsed:
                     continue
                 ptype, seq, plain = parsed
@@ -823,16 +832,16 @@ class UdpTurbo:
                 if ptype == cls.SACK and len(plain) == 132:
                     sack_base, = struct.unpack_from("!I", plain, 0)
                     bitmap = plain[4:]
-                    now = time.monotonic()
+                    ack_time = time.monotonic()
                     newly_acked_bytes = 0
                     with ack_lock:
                         if sack_base > base_seq:
-                            for s in range(base_seq, sack_base):
-                                entry = inflight.pop(s, None)
-                                if entry:
-                                    newly_acked_bytes += entry[1]
-                                    if entry[3] == 0:
-                                        sample = max(0.001, now - entry[2])
+                            for sequence in range(base_seq, sack_base):
+                                ack_entry = inflight.pop(sequence, None)
+                                if ack_entry:
+                                    newly_acked_bytes += ack_entry[1]
+                                    if ack_entry[3] == 0:
+                                        sample = max(0.001, ack_time - ack_entry[2])
                                         srtt[0] = 0.85 * srtt[0] + 0.15 * sample
                             base_seq = sack_base
                         for byte_i, bval in enumerate(bitmap):
@@ -841,12 +850,12 @@ class UdpTurbo:
                             bit_base = sack_base + byte_i * 8
                             for bit in range(8):
                                 if bval & (1 << bit):
-                                    s = bit_base + bit
-                                    if s > max_acked:
-                                        max_acked = s
-                                    entry = inflight.pop(s, None)
-                                    if entry:
-                                        newly_acked_bytes += entry[1]
+                                    sequence = bit_base + bit
+                                    if sequence > max_acked:
+                                        max_acked = sequence
+                                    ack_entry = inflight.pop(sequence, None)
+                                    if ack_entry:
+                                        newly_acked_bytes += ack_entry[1]
                         if newly_acked_bytes:
                             cwnd[0] = min(float(UDP_WIN), cwnd[0] + max(2.0, newly_acked_bytes / UDP_PAYLOAD * 0.25))
                     if newly_acked_bytes:
@@ -949,7 +958,7 @@ class UdpTurbo:
         sock.settimeout(0.015)
 
         write_q = queue.Queue(maxsize=32)
-        write_err = [None]
+        write_err: list[Exception | None] = [None]
 
         def disk_worker():
             try:
@@ -990,9 +999,9 @@ class UdpTurbo:
                 delta = s - base_seq
                 if 0 <= delta < 1024:
                     bitmap[delta >> 3] |= 1 << (delta & 7)
-            pkt = cls._seal(aead, cls.SACK, sid, ack_seq, struct.pack("!I", base_seq) + bytes(bitmap))
+            sack_packet = cls._seal(aead, cls.SACK, sid, ack_seq, struct.pack("!I", base_seq) + bytes(bitmap))
             try:
-                sock.sendto(pkt, peer_addr)
+                sock.sendto(sack_packet, peer_addr)
             except OSError:
                 pass
             ack_seq += 1
@@ -1140,7 +1149,7 @@ class Peers:
                 if (j.last_byte and now - j.last_byte < 18) or (j.state == BUSY and j.started and now - j.started < 18)
             }
         with self.lock:
-            self.peers = {k: p for k, p in self.peers.items() if now - p[3] < 12 or k in recent}
+            self.peers = {k: p for k, p in self.peers.items() if now - p[3] < 6 or k in recent}
             devices = dict(self.contacts) if not online_only else {}
             devices.update({k: p[:3] for k, p in self.peers.items()})
             return devices
@@ -1210,7 +1219,7 @@ class Peers:
                                 udp.sendto(packet, (target, DISCOVERY_PORT))
                             except OSError:
                                 pass
-                        next_send = time.monotonic() + 2
+                        next_send = time.monotonic() + 1
                     try:
                         raw, (ip, _) = udp.recvfrom(2048)
                     except socket.timeout:
@@ -1288,10 +1297,8 @@ class Peers:
         proof = hmac.digest(self.link_secret, ("host:" + self.identity.id + nonce).encode(), "sha256").hex()
         write_packet(conn, {"nonce": nonce, "proof": proof, "protocol": PROTOCOL})
         offer = read_packet(conn, MAX_METADATA)
-        pub = serialization.load_der_public_key(bytes.fromhex(offer["public"]))
-        if not isinstance(pub, ec.EllipticCurvePublicKey) or not isinstance(pub.curve, ec.SECP256R1):
-            raise ValueError("未知设备身份")
-        pub.verify(bytes.fromhex(offer["signature"]), (self.identity.id + nonce).encode(), ec.ECDSA(hashes.SHA256()))
+        pub = load_der_public_key(bytes.fromhex(offer["public"]))
+        pub.verify(bytes.fromhex(offer["signature"]), (self.identity.id + nonce).encode())
         key, name = device_id(pub), offer["name"]
         if not isinstance(name, str) or not name.isprintable() or not 0 < len(name) <= 80:
             raise ValueError("设备名称无效")
@@ -1321,14 +1328,13 @@ class Peers:
         with raw:
             tune_peer_socket(raw)
             with context.wrap_socket(raw) as conn:
-                cert = x509.load_der_x509_certificate(conn.getpeercert(binary_form=True))
-                peer = device_id(cert.public_key())
+                peer = device_id(certificate_public_key(conn.getpeercert(binary_form=True)))
                 if expected_key is not None and peer != expected_key:
                     raise ValueError("接收设备身份不匹配，请刷新附近设备")
                 hello = read_packet(conn)
                 if hello.get("protocol") != PROTOCOL:
                     raise ValueError("请两台电脑都更新并重启程序")
-                signature = self.identity.key.sign((peer + hello["nonce"]).encode(), ec.ECDSA(hashes.SHA256()))
+                signature = self.identity.key.sign((peer + hello["nonce"]).encode())
                 identity = dict(name=self.name, public=public_bytes(self.identity.key.public_key()).hex(), signature=signature.hex())
                 with self.finished:
                     if self.stop.is_set():
@@ -1422,11 +1428,12 @@ class Peers:
             self.read_content(conn, job, offer["rows"], offer.get("codec"), offer, client_endpoint=None)
         elif action == "pull" and job.outgoing:
             self.book.transition(job, [WAIT], BUSY)
-            self.send_content(conn, job, offer)
+            self.send_content(conn, job)
         else:
             raise ValueError("项目未获同意或方向不匹配")
 
-    def _serve_bench(self, conn, offer):
+    @staticmethod
+    def _serve_bench(conn, offer):
         kind = offer.get("kind")
         size = int(offer.get("size", 0))
         if not 0 < size <= 32 * 1024 * 1024:
@@ -1444,7 +1451,7 @@ class Peers:
         elif kind == "udp":
             sid = secrets.randbits(32)
             ukey = secrets.token_bytes(16)
-            usock = UdpTurbo._socket()
+            usock = UdpTurbo.create_socket()
             try:
                 usock.bind(("", 0))
                 uport = usock.getsockname()[1]
@@ -1453,6 +1460,7 @@ class Peers:
                 if not peer_addr:
                     return
 
+                # noinspection PyClassHasNoInit
                 class NullSink:
                     def write_at(self, offset, data):
                         pass
@@ -1502,7 +1510,7 @@ class Peers:
             info = read_packet(conn)
             if not info.get("ok"):
                 raise ValueError("对端未接受 UDP 测速")
-            with UdpTurbo._socket() as sock:
+            with UdpTurbo.create_socket() as sock:
                 sid, secret = int(info["sid"]), bytes.fromhex(info["key"])
                 peer = UdpTurbo.handshake_client(sock, (ip, int(info["port"])), sid, secret, timeout=0.9)
                 if not peer:
@@ -1554,7 +1562,7 @@ class Peers:
                 self.events.put(("status", f"已自动优选 {self.parallel_lanes}路并发 TCP（测速 {par_mbps:.1f} MB/s{extra}）"))
         return chosen
 
-    def _select_auto_mode(self, key, ip, port, total):
+    def _select_auto_mode(self):
         if self.transport_mode != "auto":
             return self.transport_mode
         # Start immediately with BDP-tuned multi-lane TCP (avoids 15-20s UDP probe stalls on throttled campus Wi-Fi).
@@ -1620,7 +1628,7 @@ class Peers:
                     if not read_packet(c).get("ok"):
                         return
                     serve_fn(c)
-            except Exception:
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, struct.error):
                 pass
 
         for _ in range(max(0, count)):
@@ -1646,11 +1654,10 @@ class Peers:
                     ticket = secrets.token_hex(24)
                     try:
                         peer_private = ipaddress.ip_address(conn.getpeername()[0]).is_private
-                    except Exception:
+                    except (OSError, ValueError):
                         peer_private = True
                     if client_endpoint is None:
-                        usock = UdpTurbo._socket()
-                        try:
+                        with UdpTurbo.create_socket() as usock:
                             uport, rcands = UdpTurbo.gather_candidates(usock, include_stun=not peer_private)
                             sid = secrets.randbits(32)
                             ukey = secrets.token_bytes(16)
@@ -1676,8 +1683,6 @@ class Peers:
                                 )
                                 write_packet(conn, {"saved": True})
                                 return
-                        finally:
-                            usock.close()
 
                         def recv_fb(writer):
                             sess = ParallelRecvSession(job, writer, ticket, lanes)
@@ -1694,8 +1699,7 @@ class Peers:
                         write_packet(conn, {"saved": True})
                         return
                     else:
-                        usock = UdpTurbo._socket()
-                        try:
+                        with UdpTurbo.create_socket() as usock:
                             _, rcands = UdpTurbo.gather_candidates(usock, include_stun=not peer_private)
                             write_packet(
                                 conn,
@@ -1718,8 +1722,6 @@ class Peers:
                                 )
                                 write_packet(conn, {"saved": True})
                                 return
-                        finally:
-                            usock.close()
                         if not read_message(stream.read).get("ready_lanes"):
                             raise ValueError("回退并行通道失败")
 
@@ -1788,7 +1790,7 @@ class Peers:
                         return
 
                 packed = chosen == PACKED
-                ready = {"ready": True, "codec": PACKED if packed else "raw"}
+                ready: dict[str, object] = {"ready": True, "codec": PACKED if packed else "raw"}
                 if packed and offer and offer.get("nearby") is True:
                     ticket = secrets.token_hex(24)
                     lane = self.start_lane(job, conn, ticket, False, self.port, offer.get("wfd_addrs", []))
@@ -1808,7 +1810,7 @@ class Peers:
                 lane.stop_io()
                 job.lane = None
 
-    def send_content(self, conn, job, offer=None):
+    def send_content(self, conn, job):
         try:
             with self.book.stream(job, conn):
                 write_packet(conn, dict(rows=job.rows, codec=PACKED, **self._offer_caps(), **self.nearby_capability(conn, job)))
@@ -1835,13 +1837,11 @@ class Peers:
                 fb = reply.get("fallback_parallel") or {}
                 try:
                     peer_private = ipaddress.ip_address(conn.getpeername()[0]).is_private
-                except Exception:
+                except (OSError, ValueError):
                     peer_private = True
                 if client_endpoint is not None:
                     uinfo = reply.get("udp") or {}
-                    usock = UdpTurbo._socket()
-                    used_udp = False
-                    try:
+                    with UdpTurbo.create_socket() as usock:
                         _, scands = UdpTurbo.gather_candidates(usock, include_stun=not peer_private)
                         if "cands" in uinfo:
                             write_packet(conn, {"udp_punch": scands})
@@ -1852,17 +1852,12 @@ class Peers:
                         write_packet(conn, {"udp_ok": bool(target)})
                         if target:
                             UdpTurbo.send_stream(usock, target, sid, ukey, job, iter_job_udp_chunks(job))
-                            used_udp = True
-                    finally:
-                        usock.close()
-                    if not used_udp:
+                    if not target:
                         if not read_packet(conn).get("fallback_ready"):
                             raise ValueError("回退并行通道失败")
                         self._send_parallel(conn, job, fb["ticket"], int(fb.get("lanes", self.parallel_lanes)), client_endpoint)
                 else:
-                    usock = UdpTurbo._socket()
-                    used_udp = False
-                    try:
+                    with UdpTurbo.create_socket() as usock:
                         uport, scands = UdpTurbo.gather_candidates(usock, include_stun=not peer_private)
                         sid = secrets.randbits(32)
                         ukey = secrets.token_bytes(16)
@@ -1871,10 +1866,7 @@ class Peers:
                         ack = read_packet(conn)
                         if ack.get("udp_ok") and peer_addr:
                             UdpTurbo.send_stream(usock, peer_addr, sid, ukey, job, iter_job_udp_chunks(job))
-                            used_udp = True
-                    finally:
-                        usock.close()
-                    if not used_udp:
+                    if not peer_addr or not ack.get("udp_ok"):
                         self._send_parallel(conn, job, fb["ticket"], int(fb.get("lanes", self.parallel_lanes)), None)
             elif codec == PARALLEL_CODEC:
                 pinfo = reply.get("parallel") or {}
@@ -2020,7 +2012,7 @@ class Peers:
                     self.bulk_peers.discard(key)
             return
         try:
-            mode_now = self._select_auto_mode(key, ip, port, job.total)
+            mode_now = self._select_auto_mode()
             job.check()
             lanes_now = self.parallel_lanes
             with self.connect(ip, port, key) as (conn, _, _, auth), self.book.stream(job, conn):

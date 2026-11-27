@@ -4,7 +4,7 @@
 核心模块已按职责拆分至同目录 `file_helper/` 包内，便于维护与独立调试。
 """
 
-# 调试开关：改为 True（或命令行加 --debug，或在软件底部状态栏右键开启）即可记录详细传输日志到同目录「调试日志.log」
+# 调试开关：改为 True、命令行加 --debug，或点击界面底部「调试日志」即可记录到同目录「调试日志.log」
 DEBUG = False
 
 from file_helper.config import set_debug

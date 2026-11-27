@@ -1,7 +1,6 @@
 """内置零依赖 WebRTC DataChannel 引擎（ICE/STUN + OpenSSL DTLS 1.2 + RFC 4960 SCTP/DCEP）。"""
 
 import ctypes
-import datetime
 import hashlib
 import hmac
 import io
@@ -13,7 +12,6 @@ import queue
 import re
 import secrets
 import select
-import shutil
 import socket
 import struct
 import sys
@@ -23,7 +21,8 @@ import time
 import zipfile
 import zlib
 
-from .config import AUTO_ACCEPT_MAX, BLOCK, BUSY, DONE, READY, WAIT, dlog, ec, hashes, local_addresses, serialization, x509
+from .config import AUTO_ACCEPT_MAX, BUSY, DONE, READY, WAIT, copy_stream, dlog, local_addresses
+from .mini_crypto import LIBCRYPTO, generate_private_key, self_signed_certificate
 from .storage import ChunkFileWriter
 from .transport_lan import UdpTurbo, stun_discover
 
@@ -31,34 +30,33 @@ from .transport_lan import UdpTurbo, stun_discover
 def _init_dtls_bindings():
     try:
         dll_dir = Path(sys.executable).parent / "DLLs"
-        c_candidates = sorted(dll_dir.glob("libcrypto*.dll")) if dll_dir.is_dir() else []
         s_candidates = sorted(dll_dir.glob("libssl*.dll")) if dll_dir.is_dir() else []
-        crypto = ctypes.CDLL(str(c_candidates[0])) if c_candidates else ctypes.CDLL("libcrypto-3.dll")
+        crypto = LIBCRYPTO
         ssl_lib = ctypes.CDLL(str(s_candidates[0])) if s_candidates else ctypes.CDLL("libssl-3.dll")
-        P, I, L, C = ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_char_p
-        ssl_lib.DTLS_server_method.restype = P
-        ssl_lib.SSL_CTX_new.argtypes = [P]; ssl_lib.SSL_CTX_new.restype = P
-        ssl_lib.SSL_CTX_free.argtypes = [P]
-        ssl_lib.SSL_CTX_use_certificate_ASN1.argtypes = [P, I, C]; ssl_lib.SSL_CTX_use_certificate_ASN1.restype = I
-        ssl_lib.SSL_CTX_use_PrivateKey_ASN1.argtypes = [I, P, C, L]; ssl_lib.SSL_CTX_use_PrivateKey_ASN1.restype = I
-        ssl_lib.SSL_CTX_set_tlsext_use_srtp.argtypes = [P, C]; ssl_lib.SSL_CTX_set_tlsext_use_srtp.restype = I
-        ssl_lib.SSL_new.argtypes = [P]; ssl_lib.SSL_new.restype = P
-        ssl_lib.SSL_free.argtypes = [P]
-        ssl_lib.SSL_set_bio.argtypes = [P, P, P]
-        ssl_lib.SSL_set_accept_state.argtypes = [P]
-        ssl_lib.SSL_do_handshake.argtypes = [P]; ssl_lib.SSL_do_handshake.restype = I
-        ssl_lib.SSL_read.argtypes = [P, C, I]; ssl_lib.SSL_read.restype = I
-        ssl_lib.SSL_write.argtypes = [P, C, I]; ssl_lib.SSL_write.restype = I
-        ssl_lib.SSL_is_init_finished.argtypes = [P]; ssl_lib.SSL_is_init_finished.restype = I
-        ssl_lib.SSL_ctrl.argtypes = [P, I, L, P]; ssl_lib.SSL_ctrl.restype = L
-        ssl_lib.SSL_set_options.argtypes = [P, ctypes.c_uint64]; ssl_lib.SSL_set_options.restype = ctypes.c_uint64
-        crypto.BIO_s_mem.restype = P
-        crypto.BIO_new.argtypes = [P]; crypto.BIO_new.restype = P
-        crypto.BIO_write.argtypes = [P, C, I]; crypto.BIO_write.restype = I
-        crypto.BIO_read.argtypes = [P, C, I]; crypto.BIO_read.restype = I
-        crypto.BIO_ctrl.argtypes = [P, I, L, P]; crypto.BIO_ctrl.restype = L
+        pointer, integer, long, char_p = ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_char_p
+        ssl_lib.DTLS_server_method.restype = pointer
+        ssl_lib.SSL_CTX_new.argtypes = [pointer]; ssl_lib.SSL_CTX_new.restype = pointer
+        ssl_lib.SSL_CTX_free.argtypes = [pointer]
+        ssl_lib.SSL_CTX_use_certificate_ASN1.argtypes = [pointer, integer, char_p]; ssl_lib.SSL_CTX_use_certificate_ASN1.restype = integer
+        ssl_lib.SSL_CTX_use_PrivateKey_ASN1.argtypes = [integer, pointer, char_p, long]; ssl_lib.SSL_CTX_use_PrivateKey_ASN1.restype = integer
+        ssl_lib.SSL_CTX_set_tlsext_use_srtp.argtypes = [pointer, char_p]; ssl_lib.SSL_CTX_set_tlsext_use_srtp.restype = integer
+        ssl_lib.SSL_new.argtypes = [pointer]; ssl_lib.SSL_new.restype = pointer
+        ssl_lib.SSL_free.argtypes = [pointer]
+        ssl_lib.SSL_set_bio.argtypes = [pointer, pointer, pointer]
+        ssl_lib.SSL_set_accept_state.argtypes = [pointer]
+        ssl_lib.SSL_do_handshake.argtypes = [pointer]; ssl_lib.SSL_do_handshake.restype = integer
+        ssl_lib.SSL_read.argtypes = [pointer, char_p, integer]; ssl_lib.SSL_read.restype = integer
+        ssl_lib.SSL_write.argtypes = [pointer, char_p, integer]; ssl_lib.SSL_write.restype = integer
+        ssl_lib.SSL_is_init_finished.argtypes = [pointer]; ssl_lib.SSL_is_init_finished.restype = integer
+        ssl_lib.SSL_ctrl.argtypes = [pointer, integer, long, pointer]; ssl_lib.SSL_ctrl.restype = long
+        ssl_lib.SSL_set_options.argtypes = [pointer, ctypes.c_uint64]; ssl_lib.SSL_set_options.restype = ctypes.c_uint64
+        crypto.BIO_s_mem.restype = pointer
+        crypto.BIO_new.argtypes = [pointer]; crypto.BIO_new.restype = pointer
+        crypto.BIO_write.argtypes = [pointer, char_p, integer]; crypto.BIO_write.restype = integer
+        crypto.BIO_read.argtypes = [pointer, char_p, integer]; crypto.BIO_read.restype = integer
+        crypto.BIO_ctrl.argtypes = [pointer, integer, long, pointer]; crypto.BIO_ctrl.restype = long
         return crypto, ssl_lib
-    except Exception:
+    except (OSError, AttributeError, TypeError, ValueError):
         return None, None
 
 
@@ -99,44 +97,83 @@ def webrtc_available():
     return bool(_LIBCRYPTO and _LIBSSL)
 
 
+def _global_ipv6_addresses():
+    addresses = []
+    try:
+        rows = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET6, socket.SOCK_DGRAM)
+    except OSError:
+        return addresses
+    for row in rows:
+        try:
+            ip = ipaddress.ip_address(row[4][0].split("%", 1)[0])
+        except ValueError:
+            continue
+        if ip.is_global and str(ip) not in addresses:
+            addresses.append(str(ip))
+    return addresses[:4]
+
+
 class WebRTCPeer:
     """Zero-dependency WebRTC DataChannel peer (ICE/STUN + OpenSSL DTLS 1.2 + SCTP/DCEP) for browser UDP hole punching."""
     SCTP_MTU = 1160
     SCTP_ARWND = 1024 * 1024  # 1 MB receive window: sustains 5-10+ MB/s over 5G/WAN (80-150ms RTT) without overflowing 8 MB UDP SO_RCVBUF
+    SCTP_MAX_RETRANSMITS = 8
 
     def __init__(self, server, peer_token, need_stun=True):
         if not _LIBCRYPTO or not _LIBSSL:
             raise OSError("当前环境不支持内置 DTLS")
         self.server = server
         self.peer_token = peer_token
-        self.sock = UdpTurbo._socket()
+        self.diag_id = secrets.token_hex(4)
+        self.diag_events = []
+        self._diag_keys = set()
+        self.diag_started = time.monotonic()
+        self._diag("创建 UDP socket")
+        self.sock = UdpTurbo.create_socket()
         self.sock.bind(("0.0.0.0", 0))
         self.local_port = self.sock.getsockname()[1]
+        self._diag(f"PC UDP 端口 {self.local_port}")
+        self.ipv6_addresses = _global_ipv6_addresses()
+        self.sock6 = None
+        self.local_port6 = 0
+        if self.ipv6_addresses:
+            try:
+                self.sock6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+                    try:
+                        self.sock6.setsockopt(socket.SOL_SOCKET, option, 8 * 1024 * 1024)
+                    except OSError:
+                        pass
+                try:
+                    self.sock6.bind(("::", self.local_port))
+                except OSError:
+                    self.sock6.bind(("::", 0))
+                self.local_port6 = self.sock6.getsockname()[1]
+                self.sockets = [self.sock, self.sock6]
+                self._diag(f"PC IPv6 UDP 端口 {self.local_port6}，{len(self.ipv6_addresses)} 个公网候选")
+            except OSError:
+                if self.sock6:
+                    self.sock6.close()
+                self.sock6 = None
+                self.sockets = [self.sock]
+        else:
+            self.sockets = [self.sock]
         self.srflx = stun_discover(self.sock, timeout=0.65) if need_stun else None
+        self._diag(f"STUN 公网映射成功 {self.srflx[0]}:{self.srflx[1]}" if self.srflx else "STUN 未获得公网映射")
         self.local_ufrag = secrets.token_hex(4)
         self.local_pwd = secrets.token_hex(12)
         self.remote_ufrag = ""
         self.remote_pwd = ""
         self.remote_candidates = []
+        self._stun_checks = {}
         self.peer_addr = None
         self.dtls_started = False
         self.closed = False
+        self._failure = None
 
-        key = ec.generate_private_key(ec.SECP256R1())
-        now = datetime.datetime.now(datetime.timezone.utc)
-        subj = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "landrop-webrtc")])
-        cert = (
-            x509.CertificateBuilder()
-            .subject_name(subj)
-            .issuer_name(subj)
-            .public_key(key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(days=1))
-            .not_valid_after(now + datetime.timedelta(days=30))
-            .sign(key, hashes.SHA256())
-        )
-        cert_der = cert.public_bytes(serialization.Encoding.DER)
-        key_der = key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption())
+        key = generate_private_key()
+        cert_der = self_signed_certificate(key, "landrop-webrtc", 30)
+        key_der = key.private_bytes()
         self.fingerprint = ":".join(f"{b:02X}" for b in hashlib.sha256(cert_der).digest())
 
         self.ctx = _LIBSSL.SSL_CTX_new(_LIBSSL.DTLS_server_method())
@@ -158,7 +195,7 @@ class WebRTCPeer:
         self.peer_vtag = 0
         self.local_tsn = secrets.randbits(31)
         self.peer_cum_tsn = 0
-        self.ooo_tsns = {}
+        self.ooo_tsns: dict[int, tuple[int, int, int, int, bytes]] = {}
         self.frag_buf = bytearray()
         self.src_port = 5000
         self.dst_port = 5000
@@ -181,6 +218,17 @@ class WebRTCPeer:
         threading.Thread(target=self._disk_loop, daemon=True).start()
         threading.Thread(target=self._loop, daemon=True).start()
 
+    def _diag(self, message, key=None):
+        if key is not None:
+            if key in self._diag_keys:
+                return
+            self._diag_keys.add(key)
+        event = f"PC {self.diag_id} +{time.monotonic() - self.diag_started:.2f}s {message}"
+        self.diag_events.append(event)
+        if len(self.diag_events) > 160:
+            del self.diag_events[:80]
+        dlog("WEBRTC-DIAG", event)
+
     def _disk_loop(self):
         while True:
             item = self._write_q.get()
@@ -198,6 +246,7 @@ class WebRTCPeer:
                         job.done += len(payload)
                         job.advance(len(payload))
             except Exception as exc:
+                # noinspection PyBroadException
                 try:
                     self.server.book.fail(item[0], exc)
                 except Exception:
@@ -206,15 +255,23 @@ class WebRTCPeer:
                 self._write_q.task_done()
 
     def add_candidate(self, cand_str):
-        m = re.search(r"candidate:\S+\s+\d+\s+udp\s+\d+\s+([0-9.]+)\s+(\d+)", cand_str, re.I)
-        if m:
-            ip, pt = m.group(1), int(m.group(2))
-            if 0 < pt < 65536:
-                addr = (ip, pt)
+        match = re.search(r"candidate:\S+\s+\d+\s+udp\s+\d+\s+([0-9A-Fa-f:.]+)\s+(\d+)", cand_str, re.I)
+        if match:
+            try:
+                ip = ipaddress.ip_address(match.group(1))
+                port = int(match.group(2))
+            except ValueError:
+                ip = None
+                port = 0
+            if ip is not None and not ip.is_link_local and 0 < port < 65536:
+                addr = (str(ip), port)
                 with self.lock:
                     if addr not in self.remote_candidates:
                         self.remote_candidates.append(addr)
+                        self._diag(f"手机候选 {cand_str[:240]}", key=("candidate", addr))
                 self._send_stun_check(addr)
+                return
+        self._diag(f"未支持的手机候选格式 {cand_str[:240]}", key=("unsupported-candidate", cand_str))
 
     def handle_offer(self, offer_sdp):
         m_u = re.search(r"a=ice-ufrag:(\S+)", offer_sdp)
@@ -235,6 +292,8 @@ class WebRTCPeer:
         cands = []
         for idx, ip in enumerate(ips, 1):
             cands.append(f"a=candidate:{idx} 1 UDP {2122260223 - idx} {ip} {self.local_port} typ host")
+        for idx, ip in enumerate(self.ipv6_addresses, len(cands) + 1):
+            cands.append(f"a=candidate:{idx} 1 UDP {2122260223 - idx} {ip} {self.local_port6} typ host")
         if self.srflx:
             sip, sport = self.srflx
             cands.append(f"a=candidate:99 1 UDP 1686052607 {sip} {sport} typ srflx raddr 0.0.0.0 rport {self.local_port}")
@@ -260,6 +319,12 @@ class WebRTCPeer:
         ]
         return "\r\n".join(lines)
 
+    def _send_packet(self, packet, addr):
+        sock = self.sock6 if ipaddress.ip_address(addr[0]).version == 6 else self.sock
+        if sock is None:
+            raise OSError("本机没有可用的 IPv6 socket")
+        sock.sendto(packet, addr)
+
     def _send_stun_check(self, addr):
         if self.closed or not self.remote_ufrag or not self.remote_pwd:
             return
@@ -276,8 +341,12 @@ class WebRTCPeer:
         hdr_fp = struct.pack("!HHI12s", 0x0001, len(body) + 32, 0x2112A442, txid)
         fp = (zlib.crc32(hdr_fp + body + attr_mi) & 0xFFFFFFFF) ^ 0x5354554E
         attr_fp = struct.pack("!HHI", 0x8028, 4, fp)
+        self._stun_checks[txid] = addr
+        if len(self._stun_checks) > 768:
+            for old_txid in list(self._stun_checks)[:256]:
+                self._stun_checks.pop(old_txid, None)
         try:
-            self.sock.sendto(hdr_fp + body + attr_mi + attr_fp, addr)
+            self._send_packet(hdr_fp + body + attr_mi + attr_fp, addr)
         except OSError:
             pass
 
@@ -285,16 +354,28 @@ class WebRTCPeer:
         msg_type, _, cookie = struct.unpack_from("!HHI", pkt, 0)
         if cookie != 0x2112A442:
             return
+        ip, port = addr
         if msg_type == 0x0101:
+            expected = self._stun_checks.pop(pkt[8:20], None)
+            if expected != addr:
+                self._diag(f"忽略非 ICE 的 STUN 响应 {ip}:{port}", key=("ignored-stun-response", addr))
+                return
+            self._diag(f"收到手机 STUN 成功响应 {ip}:{port}，UDP 出方向可达", key=("stun-response", addr))
             if not self.peer_addr:
                 self.peer_addr = addr
             return
         if msg_type != 0x0001:
             return
         txid = pkt[8:20]
-        ip, port = addr
-        ip_int = struct.unpack("!I", socket.inet_aton(ip))[0]
-        attr_xor = struct.pack("!HHBBHI", 0x0020, 8, 0, 1, port ^ 0x2112, ip_int ^ 0x2112A442)
+        ip_obj = ipaddress.ip_address(ip)
+        if ip_obj.version == 6:
+            packed = socket.inet_pton(socket.AF_INET6, ip)
+            mask = struct.pack("!I", 0x2112A442) + txid
+            ip_int = bytes(left ^ right for left, right in zip(packed, mask))
+            attr_xor = struct.pack("!HHBBH", 0x0020, 20, 0, 2, port ^ 0x2112) + ip_int
+        else:
+            ip_int = struct.unpack("!I", socket.inet_aton(ip))[0]
+            attr_xor = struct.pack("!HHBBHI", 0x0020, 8, 0, 1, port ^ 0x2112, ip_int ^ 0x2112A442)
         hdr_hmac = struct.pack("!HHI12s", 0x0101, len(attr_xor) + 24, 0x2112A442, txid)
         mac = hmac.new(self.local_pwd.encode("utf-8"), hdr_hmac + attr_xor, hashlib.sha1).digest()
         attr_mi = struct.pack("!HH20s", 0x0008, 20, mac)
@@ -302,7 +383,8 @@ class WebRTCPeer:
         fp = (zlib.crc32(hdr_fp + attr_xor + attr_mi) & 0xFFFFFFFF) ^ 0x5354554E
         attr_fp = struct.pack("!HHI", 0x8028, 4, fp)
         try:
-            self.sock.sendto(hdr_fp + attr_xor + attr_mi + attr_fp, addr)
+            self._send_packet(hdr_fp + attr_xor + attr_mi + attr_fp, addr)
+            self._diag(f"收到手机 STUN Binding 请求 {ip}:{port}，UDP 入方向可达", key=("stun-request", addr))
         except OSError:
             pass
         if not self.dtls_started:
@@ -332,7 +414,7 @@ class WebRTCPeer:
                 pos += 13 + rlen
                 if batch and len(batch) + len(rec) > 1280:
                     try:
-                        self.sock.sendto(bytes(batch), self.peer_addr)
+                        self._send_packet(bytes(batch), self.peer_addr)
                     except OSError:
                         pass
                     batch.clear()
@@ -341,7 +423,7 @@ class WebRTCPeer:
                 batch.extend(raw[pos:])
             if batch:
                 try:
-                    self.sock.sendto(bytes(batch), self.peer_addr)
+                    self._send_packet(bytes(batch), self.peer_addr)
                 except OSError:
                     pass
 
@@ -379,7 +461,7 @@ class WebRTCPeer:
         sack_body = struct.pack("!IIHH", self.peer_cum_tsn, self.SCTP_ARWND, len(gaps), len(dups)) + gap_bytes + dup_bytes
         return self._make_chunk(3, 0, sack_body)
 
-    def _deliver_ordered_locked(self, sid, sseq, ppid, cflags, udata):
+    def _deliver_ordered_locked(self, sid, _sseq, ppid, cflags, udata):
         if ppid == 50 and udata and udata[0] == 0x03:
             self.dc_sid = sid
             tsn = self.local_tsn
@@ -392,6 +474,7 @@ class WebRTCPeer:
             self._unacked_data = 0
             self._send_sctp_locked(self._build_sack_locked() + dc_ack)
             self.dc_open.set()
+            self._diag("DataChannel 已打开，P2P 可用")
             dlog("WEBRTC", f"dc_open peer={self.peer_token[:12]} addr={self.peer_addr}")
             return
 
@@ -415,15 +498,18 @@ class WebRTCPeer:
         book = self.server.book
         with book.lock:
             job = book.items.get((self.peer_token, job_id))
-            if not job or job.state != BUSY or job.web_writer is None:
+            if not job or job.state != BUSY or job.web_writer is None or job.route_note != "网页 WebRTC P2P 直连":
                 return
             writer = job.web_writer
         self._write_q.put((job, writer, offset, payload))
 
+    def cancel_download(self, job_id):
+        self._down_cancel.add(job_id)
+
     def _dispatch_json_msg(self, text):
         try:
             msg = json.loads(text)
-        except Exception:
+        except json.JSONDecodeError:
             return
         if msg.get("cmd") == "up_start":
             self._handle_json_msg(text, send_locked=True)
@@ -433,14 +519,14 @@ class WebRTCPeer:
     def _handle_json_msg(self, text, send_locked=False):
         try:
             msg = json.loads(text)
-        except Exception:
+        except json.JSONDecodeError:
             return
         cmd = msg.get("cmd")
         job_id = str(msg.get("id", ""))
         book = self.server.book
         try:
             job = book.get(self.peer_token, job_id)
-        except Exception:
+        except ValueError:
             return
         if cmd == "up_start" and not job.outgoing:
             try:
@@ -461,7 +547,7 @@ class WebRTCPeer:
                 dlog("WEBRTC", f"up_start err job={job_id[:8]}: {exc}")
                 book.fail(job, exc)
                 threading.Thread(target=self.send_json, args=({"ev": "up_error", "id": job_id, "error": str(exc)},), daemon=True).start()
-        elif cmd == "up_finish" and not job.outgoing:
+        elif cmd == "up_finish" and not job.outgoing and job.route_note == "网页 WebRTC P2P 直连":
             try:
                 self._write_q.join()
                 with book.lock:
@@ -476,7 +562,11 @@ class WebRTCPeer:
                 self.send_json({"ev": "up_done", "id": job_id})
             except Exception as exc:
                 dlog("WEBRTC", f"up_finish err name={job.name!r}: {exc}")
-                book.fail(job, exc)
+                self._diag(f"P2P 上传未完成，准备回退：{exc}")
+                if isinstance(exc, (ConnectionError, ValueError)):
+                    book.reset_web_upload(job)
+                else:
+                    book.fail(job, exc)
                 self.send_json({"ev": "up_error", "id": job_id, "error": str(exc)})
             finally:
                 with book.lock:
@@ -504,7 +594,7 @@ class WebRTCPeer:
                             if info.file_size != size:
                                 raise ValueError("文件大小已改变：" + relative)
                             with path.open("rb") as fsrc, archive.open(info, "w") as fdst:
-                                shutil.copyfileobj(fsrc, fdst, BLOCK)
+                                copy_stream(fsrc, fdst)
                     zraw = zbuf.getvalue()
                     zlen = len(zraw)
                     while offset < zlen and not self.closed and job.id not in self._down_cancel:
@@ -532,6 +622,7 @@ class WebRTCPeer:
                     with book.lock:
                         if job.state == BUSY:
                             job.state = READY
+                            job.progress_floor = max(job.progress_floor, job.done)
                             job.done = 0
                     dlog("WEBRTC", f"down_fallback name={job.name!r} -> HTTP")
                     return
@@ -576,16 +667,19 @@ class WebRTCPeer:
                 tsn, sid, sseq, ppid = struct.unpack_from("!IHHI", body, 0)
                 udata = body[12:]
                 diff = (tsn - self.peer_cum_tsn) & 0xFFFFFFFF
-                if 0 < diff < 0x80000000:
+                if diff == 1:
+                    self.peer_cum_tsn = tsn
+                    self._deliver_ordered_locked(sid, sseq, ppid, cflags, udata)
+                    while True:
+                        nxt = (self.peer_cum_tsn + 1) & 0xFFFFFFFF
+                        item = self.ooo_tsns.pop(nxt, None)
+                        if item is None:
+                            break
+                        self.peer_cum_tsn = nxt
+                        self._deliver_ordered_locked(*item)
+                elif 0 < diff < 0x80000000:
                     if tsn not in self.ooo_tsns:
                         self.ooo_tsns[tsn] = (sid, sseq, ppid, cflags, udata)
-                        while True:
-                            nxt = (self.peer_cum_tsn + 1) & 0xFFFFFFFF
-                            item = self.ooo_tsns.pop(nxt, None)
-                            if item is None:
-                                break
-                            self.peer_cum_tsn = nxt
-                            self._deliver_ordered_locked(*item)
                     elif len(self._dup_tsns) < 16:
                         self._dup_tsns.append(tsn)
                 elif len(self._dup_tsns) < 16:
@@ -660,13 +754,13 @@ class WebRTCPeer:
                 sseq = self.tx_sseq
                 self.tx_sseq = (self.tx_sseq + 1) & 0xFFFF
                 for idx, part in enumerate(parts):
-                    while not self.closed:
+                    while not self.closed and self._failure is None:
                         win = max(6, min(int(self.cwnd), (self.peer_arwnd // mtu) - 4))
                         if len(self.inflight) < win:
                             break
                         self._retransmit_expired_locked()
                         self.tx_cond.wait(0.005)
-                    if self.closed:
+                    if self.closed or self._failure is not None:
                         return
                     cflags = (0x02 if idx == 0 else 0) | (0x01 if idx == len(parts) - 1 else 0)
                     tsn = self.local_tsn
@@ -679,16 +773,28 @@ class WebRTCPeer:
     def flush_outbound(self, timeout=15):
         deadline = time.monotonic() + timeout
         with self.lock:
-            while self.inflight and time.monotonic() < deadline and not self.closed:
+            while self.inflight and time.monotonic() < deadline and not self.closed and self._failure is None:
                 self._retransmit_expired_locked()
                 self.tx_cond.wait(0.01)
+            if self._failure is not None:
+                raise ConnectionError(str(self._failure))
+            if self.inflight:
+                if self.closed:
+                    raise ConnectionError("WebRTC 连接已关闭，数据尚未全部确认")
+                raise TimeoutError("WebRTC 数据发送确认超时")
 
     def _retransmit_expired_locked(self):
         now = time.monotonic()
         rto = max(0.15, min(1.0, self.srtt * 2.2))
         renege_rto = max(0.9, rto * 3.0)
         resent = 0
-        for _, entry in list(self.inflight.items()):
+        for tsn, entry in list(self.inflight.items()):
+            if entry[2] >= self.SCTP_MAX_RETRANSMITS:
+                self._failure = ConnectionError(f"WebRTC 对端无响应，TSN {tsn} 已超过 {self.SCTP_MAX_RETRANSMITS} 次重传上限")
+                self.inflight.clear()
+                self.tx_cond.notify_all()
+                threading.Thread(target=self.close, daemon=True).start()
+                return
             age = now - entry[1]
             if (not entry[3] and age >= rto) or (entry[3] and age >= renege_rto):
                 entry[1] = now
@@ -705,45 +811,52 @@ class WebRTCPeer:
             self.cwnd = max(6.0, self.ssthresh)
 
     def _loop(self):
-        self.sock.setblocking(False)
+        for sock in self.sockets:
+            sock.setblocking(False)
         rbuf = ctypes.create_string_buffer(65536)
         last_punch = 0.0
         last_dtls_to = 0.0
         spray_round = 0
         while not self.closed:
             try:
-                rlist, _, _ = select.select([self.sock], [], [], 0.01)
+                rlist, _, _ = select.select(self.sockets, [], [], 0.01)
             except (OSError, ValueError):
                 break
-            while rlist and not self.closed:
-                try:
-                    pkt, addr = self.sock.recvfrom(65536)
-                except BlockingIOError:
-                    break
-                except OSError:
-                    return
-                if not pkt:
-                    continue
-                self.last_active = time.monotonic()
-                b0 = pkt[0]
-                if b0 in (0, 1) and len(pkt) >= 20:
-                    self._reply_stun(pkt, addr)
-                elif 20 <= b0 <= 63:
-                    self.dtls_started = True
-                    with self.lock:
-                        if self.closed or not self.ssl:
-                            return
-                        self.peer_addr = addr
-                        _LIBCRYPTO.BIO_write(self.rbio, pkt, len(pkt))
-                        if not _LIBSSL.SSL_is_init_finished(self.ssl):
-                            _LIBSSL.SSL_do_handshake(self.ssl)
+            for active_socket in rlist:
+                while not self.closed:
+                    try:
+                        pkt, addr = active_socket.recvfrom(65536)
+                        addr = addr[:2]
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        return
+                    if not pkt:
+                        continue
+                    self.last_active = time.monotonic()
+                    b0 = pkt[0]
+                    if b0 in (0, 1) and len(pkt) >= 20:
+                        self._reply_stun(pkt, addr)
+                    elif 20 <= b0 <= 63:
+                        if not self.dtls_started:
+                            self._diag(f"收到 DTLS 数据包 {addr[0]}:{addr[1]}，开始加密握手")
+                        self.dtls_started = True
+                        with self.lock:
+                            if self.closed or not self.ssl:
+                                return
+                            self.peer_addr = addr
+                            _LIBCRYPTO.BIO_write(self.rbio, pkt, len(pkt))
+                            if not _LIBSSL.SSL_is_init_finished(self.ssl):
+                                _LIBSSL.SSL_do_handshake(self.ssl)
+                                if _LIBSSL.SSL_is_init_finished(self.ssl):
+                                    self._diag("DTLS 加密握手完成")
+                                self._flush_wbio_locked()
+                            while _LIBSSL.SSL_is_init_finished(self.ssl):
+                                n = _LIBSSL.SSL_read(self.ssl, rbuf, 65536)
+                                if n <= 0:
+                                    break
+                                self._on_sctp_locked(rbuf.raw[:n])
                             self._flush_wbio_locked()
-                        while _LIBSSL.SSL_is_init_finished(self.ssl):
-                            n = _LIBSSL.SSL_read(self.ssl, rbuf, 65536)
-                            if n <= 0:
-                                break
-                            self._on_sctp_locked(rbuf.raw[:n])
-                        self._flush_wbio_locked()
             if self._unacked_data > 0 and not self.closed:
                 with self.lock:
                     if self._unacked_data > 0 and not self.closed and self.ssl:
@@ -761,7 +874,7 @@ class WebRTCPeer:
                     deltas = (1, -1, 2, -2, 3, -3, 4, -4, 5, 6, 7, 8)
                     for cip, cpt in cands:
                         try:
-                            if not ipaddress.ip_address(cip).is_private:
+                            if ipaddress.ip_address(cip).version == 4 and not ipaddress.ip_address(cip).is_private:
                                 for d in deltas:
                                     np = cpt + d
                                     if 1024 <= np < 65536:
@@ -786,14 +899,12 @@ class WebRTCPeer:
             self.tx_cond.notify_all()
             ssl_ptr, ctx_ptr = self.ssl, self.ctx
             self.ssl = self.ctx = self.rbio = self.wbio = None
-        try:
-            self._write_q.put(None)
-        except Exception:
-            pass
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        self._write_q.put(None)
+        for sock in self.sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
         if ssl_ptr and _LIBSSL:
             _LIBSSL.SSL_free(ssl_ptr)
         if ctx_ptr and _LIBSSL:

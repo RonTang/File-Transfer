@@ -12,21 +12,6 @@ import threading
 import zlib
 from pathlib import Path
 
-try:
-    import tkwebui
-    from tkinterdnd2 import DND_FILES, TkinterDnD
-    from cryptography import x509
-    from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    from cryptography.x509.oid import NameOID
-except ImportError as import_error:
-    MISSING = str(import_error)
-else:
-    MISSING = ""
-
-
 APP_NAME = "文件传输助手"
 APP_DIR = (
     Path(sys.executable).resolve().parent
@@ -59,17 +44,8 @@ def dlog(tag, msg):
             pass
         try:
             print(line, flush=True)
-        except Exception:
+        except (OSError, UnicodeError, ValueError):
             pass
-
-# Unified Mint-Teal Color Palette
-TEAL = "#12675c"
-TEAL_HOVER = "#0c5148"
-INK = "#152f30"
-MUTED = "#4a6261"
-PAPER = "#f1f5f3"
-SIDEBAR_BG = "#edf4f1"
-CHAT_BG = "#f6faf8"
 
 DISCOVERY_PORT = 43829
 DISCOVERY_GROUP = "239.255.43.29"
@@ -123,17 +99,27 @@ def is_image_name(name):
 
 
 def size_text(size):
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024 or unit == "TB":
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024:
             return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
         size /= 1024
+    return f"{size:.1f} TB"
 
 
 def rate_text(bps):
-    for unit in ("B/s", "KB/s", "MB/s", "GB/s"):
-        if bps < 1000 or unit == "GB/s":
+    for unit in ("B/s", "KB/s", "MB/s"):
+        if bps < 1000:
             return f"{bps:.0f} {unit}" if unit == "B/s" else f"{bps:.1f} {unit}"
         bps /= 1000
+    return f"{bps:.1f} GB/s"
+
+
+def copy_stream(source, target, block_size=BLOCK):
+    while True:
+        data = source.read(block_size)
+        if not data:
+            return
+        target.write(data)
 
 
 def local_addresses(broadcasts=False):

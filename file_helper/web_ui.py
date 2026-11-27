@@ -10,6 +10,14 @@ header{display:flex;align-items:center;gap:10px;padding:12px 16px;background:#ff
 header h1{margin:0;font-size:16px;font-weight:700;letter-spacing:.2px}
 #badge{margin-left:auto;font-size:12px;padding:3px 10px;border-radius:999px;background:#e6f1ea;color:#155749;white-space:nowrap}
 #badge.ok{background:#ddf3ea;color:#0d6558}#badge.warn{background:#f4efe4;color:#7a5b1e}
+#diag-open{border:1px solid #cfe0d9;border-radius:8px;padding:4px 8px;background:#f7fbf9;color:#41685e;font:12px system-ui;white-space:nowrap}
+#diag{width:min(92vw,680px);padding:12px}
+#diag h2{margin:0 0 5px;font-size:16px}
+#diag p{margin:0 0 9px;color:#657d75;font-size:12px}
+#diag-log{display:block;width:100%;height:48vh;min-height:220px;resize:none;border:1px solid #cfe0d9;border-radius:8px;padding:9px;background:#f5f8f7;color:#284a42;font:11px/1.55 ui-monospace,Consolas,monospace;user-select:text;white-space:pre-wrap;overflow-wrap:anywhere}
+.diag-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:10px}
+.diag-actions button{border:1px solid #c7dbd2;border-radius:8px;padding:7px 14px;background:#edf5f1;color:#155749;font:13px system-ui}
+.diag-actions button.primary{background:#12675c;border-color:#12675c;color:white}
 #lan-tip{display:none;align-items:center;gap:8px;padding:8px 14px;background:#fef7e6;border-bottom:1px solid #edd9a3;color:#6e4e10;font-size:12.5px;flex-shrink:0}
 #lan-tip.show{display:flex}
 #lan-tip a{margin-left:auto;padding:4px 10px;border-radius:7px;background:#12675c;color:#fff;text-decoration:none;font-size:12px;white-space:nowrap}
@@ -20,12 +28,21 @@ header h1{margin:0;font-size:16px;font-weight:700;letter-spacing:.2px}
 .msg{display:flex;flex-direction:row;align-items:flex-end;gap:6px;max-width:92%}
 .msg.me{align-self:flex-end;flex-direction:row-reverse}
 .msg.peer{align-self:flex-start}
+.msg.new{animation:msg-in .18s ease-out}
+@keyframes msg-in{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:translateY(0)}}
+@media(prefers-reduced-motion:reduce){.msg.new{animation:none}}
 .bubble{border-radius:14px;padding:9px 12px;background:#ffffff;border:1px solid #d7e4de;box-shadow:0 1px 2px rgba(15,48,40,.04);max-width:100%;overflow-wrap:anywhere}
 .msg.me .bubble{background:#dff2eb;border-color:#bfe2d5;border-top-right-radius:4px}
 .msg.peer .bubble{background:#ffffff;border-color:#d7e4de;border-top-left-radius:4px}
 .msg.me .bubble.text-only{background:#12675c;color:#ffffff;border-color:#12675c}
 .text-body{white-space:pre-wrap;word-break:break-word;font-size:15px;line-height:1.5;margin:0}
 .chat-img{display:block;max-width:min(240px,64vw);max-height:240px;width:auto;height:auto;border-radius:9px;cursor:zoom-in;background:#eaf0ed}
+.image-frame{position:relative;max-width:100%}
+.image-wait{width:min(240px,64vw);height:150px;border-radius:9px;background:linear-gradient(145deg,#e5efeb,#f4f8f6);color:#68847a;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;overflow:hidden;position:relative}
+.image-wait::after{content:"";position:absolute;inset:0;background:linear-gradient(105deg,transparent 30%,#ffffff80 48%,transparent 66%);transform:translateX(-100%);animation:image-shine 1.8s ease-in-out infinite}
+.image-wait-logo{width:38px;height:38px;display:grid;place-items:center;border:1px solid #cbded5;border-radius:11px;background:#ffffff80;color:#4d7a6a;font-size:15px;font-weight:600}
+.image-wait-text{font-size:12px;font-variant-numeric:tabular-nums}
+@keyframes image-shine{55%,100%{transform:translateX(100%)}}
 .fcard{display:flex;align-items:center;gap:10px;min-width:190px}
 .fcard img.ficon{width:30px;height:30px;flex-shrink:0}
 .finfo{flex:1;min-width:0}
@@ -43,7 +60,7 @@ button.icon{font:inherit;border:1px solid #cfe0d9;border-radius:10px;width:38px;
 button.icon.primary{background:#12675c;border-color:#12675c;color:#ffffff}
 button.icon:disabled{opacity:.5}
 button.icon svg{width:19px;height:19px}
-#msg{flex:1;min-height:38px;max-height:110px;resize:none;border:1px solid #cfe0d9;border-radius:10px;padding:8px 11px;font:15px/1.4 system-ui,"Microsoft YaHei",sans-serif;color:#163731;background:#fafcfb;outline:none}
+#msg{flex:1;min-width:0;min-height:38px;max-height:110px;resize:none;border:1px solid #cfe0d9;border-radius:10px;padding:8px 11px;font:15px/1.4 system-ui,"Microsoft YaHei",sans-serif;color:#163731;background:#fafcfb;outline:none}
 #msg:focus{border-color:#12675c;background:#ffffff}
 #status{font-size:12px;color:#5d746d;margin-top:5px;min-height:1.2em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 form{margin:0;display:inline-flex}
@@ -56,14 +73,14 @@ dialog img.full{display:block;width:auto;height:auto;max-width:84vw;max-height:7
 @media(max-width:520px){#app{border:0}.msg{max-width:94%}}
 </style>
 <div id="app">
- <header><h1>文件传输助手</h1><span id="badge">正在连接…</span></header>
+ <header><h1>文件传输助手</h1><span id="badge">正在连接…</span><button id="diag-open" type="button">诊断</button></header>
  <div id="lan-tip"><span>检测到与电脑在同一局域网，建议改用本地局域网连接以获得更快速度</span><a id="lan-go" href="#">切到本地</a><button id="lan-close" title="关闭">×</button></div>
  <div id="chat"><div class="empty" id="empty">输入文字直接发，粘贴/拖入图片或 ≤10 MB 文件/文件夹将自动接收，大文件需确认下载。</div></div>
  <div id="composer">
   <div class="cbar">
    <button class="icon" id="pick"></button>
    <button class="icon" id="dir"></button>
-   <textarea id="msg" rows="1" placeholder="输入文字按 Enter 发送，或粘贴图片/文件…"></textarea>
+   <textarea id="msg" rows="1" placeholder="输入消息…"></textarea>
    <button class="icon primary" id="send"></button>
   </div>
   <div id="status" role="status"></div>
@@ -71,13 +88,29 @@ dialog img.full{display:block;width:auto;height:auto;max-width:84vw;max-height:7
   <input hidden type="file" id="folder" webkitdirectory multiple>
  </div>
 </div>
+<dialog id="diag"><h2>远程连接诊断</h2><p>复现一次 P2P 失败后点击“复制日志”。日志含网络地址，仅保存于当前页面会话，请发给你信任的人排查。</p><textarea id="diag-log" readonly spellcheck="false"></textarea><div class="diag-actions"><button id="diag-close" type="button">关闭</button><button id="diag-copy" class="primary" type="button">复制日志</button></div></dialog>
 <script>
 const base='__BASE__', $=id=>document.getElementById(id), bodies=new Map(), running=new Set();
-const localClips=new Map(), localTexts=new Map(), localUrls=new Map(), autoDone=new Set(), autoBlobs=new Map(), ackedInline=new Set();
+const localClips=new Map(), localTexts=new Map(), localUrls=new Map(), autoDone=new Set(), autoBlobs=new Map(), ackedInline=new Set(), imageLoads=new Set();
 const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined&&text!=='')n.textContent=text;return n};
 function id(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('')}
 function size(n,base=1024){let i=0;while(n>=base&&i<4){n/=base;i++}return n.toFixed(i?1:0)+' '+['B','KB','MB','GB','TB'][i]}
 function fmtTime(ts){if(!ts)return '';const d=new Date(ts*1000),now=new Date(),hm=String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');return d.toDateString()===now.toDateString()?('今天 '+hm):((d.getMonth()+1)+'/'+d.getDate()+' '+hm)}
+function scrollChatToBottom(chat=$('chat')){chat.scrollTo({top:chat.scrollHeight,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'})}
+const diagKey=base+'-diagnostics',diagEvents=[],serverDiagSeen=new Set();
+let rtcDiagFetching=false, rtcServerId='', rtcServerEvents=[];
+try{const saved=JSON.parse(sessionStorage.getItem(diagKey)||'[]');if(Array.isArray(saved))diagEvents.push(...saved.slice(-240))}catch{}
+function renderDiag(){const box=$('diag-log');box.value=diagEvents.join('\n');box.scrollTop=box.scrollHeight}
+function appendDiag(line){diagEvents.push(line);if(diagEvents.length>300)diagEvents.splice(0,diagEvents.length-300);try{sessionStorage.setItem(diagKey,JSON.stringify(diagEvents))}catch{}if($('diag').open)renderDiag()}
+function diagLog(message,details){const d=new Date(),time=String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')+':'+String(d.getSeconds()).padStart(2,'0')+'.'+String(d.getMilliseconds()).padStart(3,'0');let suffix='';if(details!==undefined)suffix=' '+(typeof details==='string'?details:JSON.stringify(details));appendDiag(time+' '+message+suffix)}
+function showServerDiag(events){if(!Array.isArray(events))return;for(const event of events){if(typeof event==='string'&&!serverDiagSeen.has(event)){serverDiagSeen.add(event);appendDiag(event);if(rtcServerId&&event.startsWith('PC '+rtcServerId+' '))rtcServerEvents.push(event)}}}
+async function syncRtcDiagnostics(){if(rtcDiagFetching)return;rtcDiagFetching=true;try{const result=await api('webrtc-diagnostics');showServerDiag(result.diagnostics)}catch(ex){diagLog('读取 PC 诊断失败',ex.message||String(ex))}finally{rtcDiagFetching=false}}
+$('diag-open').onclick=()=>{$('diag').showModal();renderDiag();syncRtcDiagnostics()};
+$('diag-close').onclick=()=>$('diag').close();
+$('diag-copy').onclick=async()=>{await syncRtcDiagnostics();renderDiag();const box=$('diag-log');try{await navigator.clipboard.writeText(box.value)}catch{box.focus();box.select();document.execCommand('copy')}const button=$('diag-copy');button.textContent='已复制';setTimeout(()=>button.textContent='复制日志',1600)};
+window.addEventListener('error',e=>diagLog('页面脚本错误',e.message));
+window.addEventListener('unhandledrejection',e=>diagLog('未处理的异步错误',String(e.reason)));
+diagLog('页面启动',{协议:location.protocol,主机:location.hostname,浏览器:navigator.userAgent,WebRTC支持:!!window.RTCPeerConnection});
 let lanTipDismissed=false;
 $('lan-close').onclick=()=>{lanTipDismissed=true;$('lan-tip').classList.remove('show')};
 async function api(route,data,signal){const headers={'X-Pinggy-No-Screen':'1'};
@@ -129,11 +162,19 @@ async function sendText(){
 $('send').onclick=()=>sendText().catch(error);
 $('msg').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();sendText().catch(error)}});
 $('msg').addEventListener('input',()=>{const b=$('msg');b.style.height='auto';b.style.height=Math.min(110,b.scrollHeight)+'px'});
-$('pick').onclick=()=>$('files').click();$('dir').onclick=()=>$('folder').click();
+$('pick').onclick=()=>$('files').click();
+$('dir').onclick=()=>$('folder').click();
 $('files').onchange=e=>{for(const f of e.target.files)sendItem({rows:[[f.name,f.size]],files:[f],clip:f.type.startsWith('image/')?'image':''}).catch(error);e.target.value=''};
-$('folder').onchange=e=>{const groups=new Map();for(const f of e.target.files){const parts=f.webkitRelativePath.split('/');let d=groups.get(parts[0]);
+$('folder').onchange=e=>{const selected=Array.from(e.target.files||[]);e.target.value='';if(!selected.length)return;
+ if(selected.some(f=>!f.webkitRelativePath)){
+  if(selected.length===1){const f=selected[0];sendItem({rows:[[f.name,f.size]],files:[f],clip:f.type.startsWith('image/')?'image':''}).catch(error);return}
+  const folderName='手机文件-'+new Date().toISOString().slice(0,19).replace(/[:T]/g,'-');
+  const d={rows:[[folderName,null]],files:selected};for(const f of selected)d.rows.push([folderName+'/'+f.name,f.size]);
+  $('status').textContent='浏览器无法读取原目录，已将 '+selected.length+' 个文件打包为新文件夹';sendItem(d).catch(error);return
+ }
+ const groups=new Map();for(const f of selected){const relative=f.webkitRelativePath,parts=relative.split('/');let d=groups.get(parts[0]);
  if(!d){d={rows:[],files:[],dirs:new Set()};groups.set(parts[0],d)}for(let i=1;i<parts.length;i++){const p=parts.slice(0,i).join('/');if(!d.dirs.has(p)){d.dirs.add(p);d.rows.push([p,null])}}
- d.rows.push([f.webkitRelativePath,f.size]);d.files.push(f)}for(const d of groups.values())sendItem(d).catch(error);e.target.value=''};
+ d.rows.push([relative,f.size]);d.files.push(f)}for(const d of groups.values())sendItem(d).catch(error)};
 async function visit(entry,parent,d){const path=parent+entry.name;if(entry.isFile){const f=await new Promise((ok,no)=>entry.file(ok,no));d.rows.push([path,f.size]);d.files.push(f)}
  else{d.rows.push([path,null]);const reader=entry.createReader();for(;;){const children=await new Promise((ok,no)=>reader.readEntries(ok,no));if(!children.length)break;for(const c of children)await visit(c,path+'/',d)}}}
 document.addEventListener('paste',async e=>{
@@ -165,6 +206,7 @@ appEl.ondrop=async e=>{e.preventDefault();appEl.classList.remove('over');const e
 
 const controllers=new Map(), rtcCallbacks=new Map(), rtcDowns=new Map();
 let rtcPC=null, rtcDC=null, rtcReady=false, rtcState='idle', rtcTries=0, rtcWaiters=[];
+let rtcCandidateMappings=new Map(), rtcSymmetricNAT=false;
 function notifyRTC(){const ws=rtcWaiters;rtcWaiters=[];ws.forEach(f=>f(rtcReady))}
 function waitRTC(ms=3800){
  if(rtcReady&&rtcDC?.readyState==='open')return Promise.resolve(true);
@@ -173,10 +215,36 @@ function waitRTC(ms=3800){
 }
 function hexToBytes16(h){const a=new Uint8Array(16);for(let i=0;i<16;i++)a[i]=parseInt(h.slice(i*2,i*2+2),16);return a}
 function bytes16ToHex(a){let s='';for(let i=0;i<16;i++)s+=a[i].toString(16).padStart(2,'0');return s}
+async function logRtcStats(pc,stage){
+ if(!pc)return;
+ try{
+  const report=await pc.getStats(),candidates=new Map(),pairs=[];
+  for(const stat of report.values())if(stat.type==='local-candidate'||stat.type==='remote-candidate')candidates.set(stat.id,{方向:stat.type==='local-candidate'?'手机':'PC',类型:stat.candidateType,地址:stat.address||stat.ip||'',端口:stat.port,协议:stat.protocol});
+  for(const stat of report.values())if(stat.type==='candidate-pair'&&(stat.nominated||stat.state==='succeeded'||stat.state==='failed'))pairs.push({状态:stat.state,已选定:!!stat.nominated,本地:candidates.get(stat.localCandidateId),远端:candidates.get(stat.remoteCandidateId),发送字节:stat.bytesSent,接收字节:stat.bytesReceived});
+  diagLog(stage,pairs.length?pairs.slice(0,4):'尚无成功或选定的 ICE 候选对');
+ }catch(ex){diagLog(stage+'：读取统计失败',ex.message||String(ex))}
+}
+function noteRTCCandidate(candidate){
+ if(!candidate.includes(' typ srflx '))return;
+ const parts=candidate.trim().split(/\s+/),ip=parts[4],port=parts[5],raddr=parts[parts.indexOf('raddr')+1],rport=parts[parts.indexOf('rport')+1];
+ if(!ip||!port||!raddr||!rport)return;
+ const key=ip+'|'+raddr+'|'+rport,ports=rtcCandidateMappings.get(key)||new Set();
+ ports.add(port);rtcCandidateMappings.set(key,ports);
+ if(ports.size>1&&!rtcSymmetricNAT){rtcSymmetricNAT=true;diagLog('检测到对称 NAT 候选特征',{本机地址:raddr+':'+rport,公网地址:ip,不同映射端口:Array.from(ports)})}
+}
+function scheduleRTCRetry(transient=false){
+ if(rtcTries>=3){diagLog('已完成三次 P2P 尝试，使用 HTTPS 公网中转');return}
+ const progressed=rtcServerEvents.some(event=>/收到手机 STUN|收到 DTLS|DTLS 加密握手完成|DataChannel 已打开/.test(event));
+ if(!transient&&rtcSymmetricNAT&&!progressed){diagLog('对称 NAT 下未收到手机 UDP 或 DTLS 数据，不再重复打洞，使用 HTTPS 公网中转');return}
+ diagLog(progressed?'已有 UDP 或 DTLS 进展，将重试 P2P':transient?'信令或初始化异常，将重试 P2P':'未确认对称 NAT，将再尝试一次 P2P');
+ setTimeout(initRTC,2500);
+}
 async function initRTC(){
  if(!window.RTCPeerConnection||rtcState==='connecting'||rtcReady)return;
  if(rtcPC){try{rtcPC.close()}catch{}rtcPC=null}
  rtcState='connecting';rtcReady=false;rtcDC=null;rtcTries++;
+ rtcCandidateMappings=new Map();rtcSymmetricNAT=false;rtcServerId='';rtcServerEvents=[];
+ diagLog('开始建立 P2P',{尝试次数:rtcTries});
  let offerSent=false, pendingCands=[];
  try{
   const pc=new RTCPeerConnection({iceServers:[{urls:['stun:stun.hitv.com:3478','stun:stun.miwifi.com:3478','stun:stun.chat.bilibili.com:3478','stun:stun.l.google.com:19302']}]});
@@ -184,24 +252,29 @@ async function initRTC(){
   let gatherDone=null;
   const gatherP=new Promise(r=>{gatherDone=r});
   pc.onicecandidate=e=>{
-   if(!e.candidate){gatherDone?.();return}
+   if(!e.candidate){diagLog('手机 ICE 候选收集完成');gatherDone?.();return}
    const c=e.candidate.candidate||'';
+   diagLog('手机 ICE 候选',c);
+   noteRTCCandidate(c);
    if(c.includes(' typ srflx '))gatherDone?.();
-   if(offerSent&&c)api('webrtc-ice',{candidate:c}).catch(()=>{});
+   if(offerSent&&c)api('webrtc-ice',{candidate:c}).then(result=>showServerDiag(result.diagnostics)).catch(ex=>diagLog('发送 ICE 候选失败',ex.message||String(ex)));
    else if(c)pendingCands.push(c);
   };
-  pc.onicegatheringstatechange=()=>{if(pc.iceGatheringState==='complete')gatherDone?.()};
+  pc.onicegatheringstatechange=()=>{diagLog('ICE 收集状态',pc.iceGatheringState);if(pc.iceGatheringState==='complete')gatherDone?.()};
   pc.oniceconnectionstatechange=()=>{
    if(pc!==rtcPC)return;
+   diagLog('ICE 连接状态',pc.iceConnectionState);
    if(pc.iceConnectionState==='failed'||pc.iceConnectionState==='closed'){
+    logRtcStats(pc,'ICE 失败时的候选对');
     rtcReady=false;rtcDC=null;rtcState='failed';notifyRTC();
-    if(rtcTries<3)setTimeout(initRTC,2500);
+    syncRtcDiagnostics().finally(()=>scheduleRTCRetry());
    }
   };
   const dc=pc.createDataChannel('landrop',{ordered:true});
   dc.binaryType='arraybuffer';
-  dc.onopen=()=>{if(pc!==rtcPC)return;rtcDC=dc;rtcReady=true;rtcState='ready';notifyRTC();refresh().catch(()=>{})};
-  dc.onclose=dc.onerror=()=>{if(pc!==rtcPC)return;rtcReady=false;rtcDC=null;if(rtcState==='ready')rtcState='failed';notifyRTC()};
+  dc.onopen=()=>{if(pc!==rtcPC)return;rtcDC=dc;rtcReady=true;rtcState='ready';diagLog('DataChannel 已打开，P2P 可用');logRtcStats(pc,'P2P 已选定的候选对');notifyRTC();refresh().catch(()=>{})};
+  dc.onclose=()=>{if(pc!==rtcPC)return;diagLog('DataChannel 已关闭');rtcReady=false;rtcDC=null;if(rtcState==='ready')rtcState='failed';notifyRTC()};
+  dc.onerror=()=>{if(pc!==rtcPC)return;diagLog('DataChannel 报错');rtcReady=false;rtcDC=null;if(rtcState==='ready')rtcState='failed';notifyRTC()};
   dc.onmessage=e=>{
    if(typeof e.data==='string'){
     let m;try{m=JSON.parse(e.data)}catch{return}
@@ -217,17 +290,23 @@ async function initRTC(){
   };
   const offer=await pc.createOffer();await pc.setLocalDescription(offer);
   await Promise.race([gatherP,new Promise(r=>setTimeout(r,location.protocol==='https:'?1200:350))]);
+  diagLog('发送 SDP Offer',{候选数量:(pc.localDescription.sdp.match(/a=candidate:/g)||[]).length});
   const ans=await api('webrtc-offer',{sdp:pc.localDescription.sdp});
+  const firstServerEvent=Array.isArray(ans.diagnostics)?ans.diagnostics.find(event=>event.startsWith('PC ')):null;
+  rtcServerId=firstServerEvent?firstServerEvent.split(' ')[1]:'';
+  showServerDiag(ans.diagnostics);
   if(ans&&ans.sdp&&pc===rtcPC){
+   diagLog('收到 PC SDP Answer');
    await pc.setRemoteDescription({type:'answer',sdp:ans.sdp});
    offerSent=true;
    const extra=pendingCands;pendingCands=[];
-   for(const c of extra){if(!pc.localDescription.sdp.includes(c))api('webrtc-ice',{candidate:c}).catch(()=>{})}
-   setTimeout(()=>{if(pc===rtcPC&&!rtcReady&&rtcState==='connecting'){rtcState='failed';notifyRTC();if(rtcTries<3)setTimeout(initRTC,2500)}},6500);
+   for(const c of extra){if(!pc.localDescription.sdp.includes(c))api('webrtc-ice',{candidate:c}).then(result=>showServerDiag(result.diagnostics)).catch(ex=>diagLog('发送 ICE 候选失败',ex.message||String(ex)))}
+   setTimeout(()=>{if(pc===rtcPC&&!rtcReady&&rtcState==='connecting'){diagLog('P2P 连接超时',{ICE状态:pc.iceConnectionState,连接状态:pc.connectionState});logRtcStats(pc,'P2P 超时时的候选对');rtcState='failed';notifyRTC();syncRtcDiagnostics().finally(()=>scheduleRTCRetry())}},6500);
   }else{throw Error('no sdp')}
- }catch{
+ }catch(ex){
+  diagLog('P2P 初始化异常',ex.message||String(ex));
   rtcReady=false;rtcDC=null;rtcState='failed';notifyRTC();
-  if(rtcTries<3)setTimeout(initRTC,2500);
+  scheduleRTCRetry(true);
  }
 }
 const isHttps=location.protocol==='https:', isCF=location.hostname.endsWith('.trycloudflare.com'), isLhr=location.hostname.endsWith('.lhr.life');
@@ -310,23 +389,27 @@ async function rtcFetchBlob(j,mime='application/octet-stream'){
   rtcDC.send(JSON.stringify({cmd:'down_start',id:j.id}));
  });
 }
-async function fetchRtcImage(j){
- if(localUrls.has(j.id))return;
+async function loadImage(j){
+ if(localUrls.has(j.id)||imageLoads.has(j.id))return;
+ imageLoads.add(j.id);
+ const url=base+'/preview/'+j.id;
  try{
-  if(!rtcReady&&rtcState==='connecting')await waitRTC(3500);
-  if(rtcReady&&!rtcSlow&&rtcDC?.readyState==='open'){
-   const blob=await rtcFetchBlob(j,'image/png');
-   localUrls.set(j.id,URL.createObjectURL(blob));
-   localClips.set(j.id,blob);
-   last='';
-   await refresh();
-   return;
+  let blob=null;
+  if(window.caches){const cached=await caches.match(url);if(cached)blob=await cached.blob()}
+  if(!blob){
+   if(useRTC&&!rtcSlow&&j.outgoing){
+    if(!rtcReady&&rtcState==='connecting')await waitRTC(3500);
+    if(rtcReady&&rtcDC?.readyState==='open'){try{blob=await rtcFetchBlob(j,'image/png')}catch{}}
+   }
+   if(!blob){const response=await fetch(url,{cache:'no-store'});if(!response.ok)throw Error('图片下载失败');blob=await response.blob()}
+   if(window.caches){const cache=await caches.open('landrop-images-v1');await cache.put(url,new Response(blob,{headers:{'Content-Type':blob.type||'image/png'}}))}
   }
- }catch{}
- localUrls.set(j.id,base+'/preview/'+j.id);
- last='';
- await refresh();
+  localUrls.set(j.id,URL.createObjectURL(blob));localClips.set(j.id,blob);last='';await refresh();
+ }catch{
+  localUrls.set(j.id,url);last='';await refresh();
+ }finally{imageLoads.delete(j.id)}
 }
+if(window.caches)caches.open('landrop-images-v1').then(cache=>cache.keys()).then(keys=>{for(const request of keys)if(request.url.includes('/preview/')&&!request.url.includes(base+'/preview/'))caches.open('landrop-images-v1').then(cache=>cache.delete(request))}).catch(()=>{});
 async function fetchSmallFile(j,autoTrigger=false){
  const dlName=j.folder?(j.name+'.zip'):j.name;
  if(autoBlobs.has(j.id)){if(!autoTrigger)saveBlob(autoBlobs.get(j.id),dlName);return}
@@ -374,6 +457,7 @@ async function upload(j){if(running.has(j.id))return;running.add(j.id);const ctl
   }
  }
  if(!okRTC){
+  if(useRTC)diagLog('使用 HTTPS 公网中转',{名称:j.name,大小:body?.size||j.total});
   const minChunk=isLhr?32768:(isCF?262144:4*1024*1024);
   if(body&&body.size>=minChunk){
    const chunk=isLhr?32768:(isCF?262144:1048576),lanes=isLhr?1:(isCF?1:4),total=Math.ceil(body.size/chunk);let next=0;
@@ -430,7 +514,7 @@ function clipboardMenu(e,j){
  menu.style.left=Math.max(0,Math.min(e.clientX,innerWidth-menu.offsetWidth))+'px';menu.style.top=Math.max(0,Math.min(e.clientY,innerHeight-menu.offsetHeight))+'px';b.focus()
 }
 
-let last='',loading=false,prevCount=0;
+let last='',loading=false,chatReady=false;
 const domCards=new Map();
 function jobSubText(j){
  let st=j.state;
@@ -452,6 +536,7 @@ async function refresh(forceScroll=false){
   else if(rtcState==='connecting'&&!rtcSlow){badge.textContent='正在建立 P2P…';badge.className=''}
   else if(isCF){badge.textContent='Cloudflare 通道';badge.className='ok'}
   else{badge.textContent='公网中转';badge.className='warn'}
+  if(useRTC&&(rtcState==='connecting'||$('diag').open))syncRtcDiagnostics();
 
   for(const j of jobs){
    if(!j.outgoing&&j.state==='已同意'&&bodies.has(j.id))upload(j);
@@ -460,8 +545,8 @@ async function refresh(forceScroll=false){
    if(j.outgoing&&j.clip==='text'&&j.text&&j.state!=='已完成'&&!ackedInline.has(j.id)){
     ackedInline.add(j.id);api('ack-inline/'+j.id,{}).catch(()=>{});
    }
-   if(j.outgoing&&j.is_image&&useRTC&&!rtcSlow&&!localUrls.has(j.id)&&!autoDone.has(j.id)){
-    autoDone.add(j.id);fetchRtcImage(j);
+   if(j.is_image&&!localUrls.has(j.id)&&!imageLoads.has(j.id)&&(j.outgoing||j.state==='已完成')){
+    loadImage(j);
    }
    if(j.outgoing&&j.auto&&!j.is_image&&j.clip!=='text'&&j.state==='已同意'&&!autoDone.has(j.id)){
     autoDone.add(j.id);fetchSmallFile(j,true);
@@ -470,45 +555,55 @@ async function refresh(forceScroll=false){
   const sig=JSON.stringify(jobs);if(last===sig&&!forceScroll)return;last=sig;
   const chat=$('chat'), nearBottom=chat.scrollHeight-chat.scrollTop-chat.clientHeight<90;
   if(!jobs.length){
-   domCards.clear();chat.replaceChildren(el('div','empty','输入文字直接发，粘贴/拖入图片或 ≤10 MB 文件/文件夹将自动接收，大文件需确认下载。'));prevCount=0;return;
+   domCards.clear();chat.replaceChildren(el('div','empty','输入文字直接发，粘贴/拖入图片或 ≤10 MB 文件/文件夹将自动接收，大文件需确认下载。'));return;
   }
+  chat.querySelector('.empty')?.remove();
   if(jobs.length===domCards.size&&jobs.every(j=>{
    const c=domCards.get(j.id);if(!c)return false;
    const isText=j.clip==='text'&&(j.text||localTexts.has(j.id));
-   const isImg=j.is_image&&(localUrls.has(j.id)||j.outgoing||j.state==='已完成');
-   return c.structSig===`${j.state}|${isText}|${isImg}|${!!j.error}`;
+   const isImg=j.is_image;
+   return c.structSig===`${j.state}|${isText}|${isImg}|${!!j.error}|${localUrls.has(j.id)}`;
   })){
    for(const j of jobs){
     const c=domCards.get(j.id);
     if(c.subEl)c.subEl.textContent=jobSubText(j);
     if(c.metaTxtEl)c.metaTxtEl.textContent=jobMetaText(j,c.isText,c.isImg,!j.outgoing);
    }
-   if(forceScroll)chat.scrollTop=chat.scrollHeight;
+   if(forceScroll)scrollChatToBottom(chat);
    return;
   }
-  domCards.clear();
-  chat.replaceChildren();
-  let lastTs=0;
-  for(const j of jobs){
-   if(j.ts&&(!lastTs||j.ts-lastTs>=300)){
-    chat.append(el('div','time-sep',fmtTime(j.ts)));
-    lastTs=j.ts;
-   }
+  const ids=new Set(jobs.map(j=>j.id));
+  for(const [jobId,card] of domCards){
+   if(!ids.has(jobId)){card.entry.remove();domCards.delete(jobId)}
+  }
+  let lastTs=0,added=false,changed=false;
+  for(const [index,j] of jobs.entries()){
+   let card=domCards.get(j.id);
+   const isNew=!card,currentIsText=j.clip==='text'&&(j.text||localTexts.get(j.id));
+   const nextStructSig=`${j.state}|${currentIsText}|${j.is_image}|${!!j.error}|${localUrls.has(j.id)}`;
+   if(!card||card.structSig!==nextStructSig){
    const isMe=!j.outgoing;
    const wrap=el('div','msg '+(isMe?'me':'peer'));
    const isText=j.clip==='text'&&(j.text||localTexts.has(j.id));
-   const isImg=j.is_image&&(localUrls.has(j.id)||j.outgoing||j.state==='已完成');
+   const isImg=j.is_image;
    const bub=el('div','bubble'+(isText?' text-only':''));
    let subEl=null, metaTxtEl=null;
    if(isText){
     bub.append(el('p','text-body',j.text||localTexts.get(j.id)));
     bub.addEventListener('contextmenu',e=>clipboardMenu(e,j));
    }else if(isImg){
-    const waitRtcImg=useRTC&&!rtcSlow&&j.outgoing&&!localUrls.has(j.id)&&(rtcReady||rtcState==='connecting');
-    const src=localUrls.get(j.id)||(waitRtcImg?'':(base+'/preview/'+j.id));
-    const img=el('img','chat-img');if(src)img.src=src;img.alt=j.name;img.onclick=()=>src&&openImageLightbox(src);
-    img.addEventListener('contextmenu',e=>clipboardMenu(e,j));
-    bub.append(img);
+    const src=localUrls.get(j.id)||'';
+    const frame=el('div','image-frame'),waiting=el('div','image-wait');
+    subEl=el('span','image-wait-text',jobSubText(j));
+    waiting.append(el('span','image-wait-logo','图'),subEl);frame.append(waiting);
+    if(src){
+     const img=el('img','chat-img');img.alt=j.name;img.style.display='none';
+     img.onclick=()=>openImageLightbox(src);
+     img.addEventListener('load',()=>{waiting.remove();img.style.display='block';if(chat.scrollHeight-chat.scrollTop-chat.clientHeight<320)scrollChatToBottom(chat)});
+     img.addEventListener('error',()=>{img.remove();subEl.textContent='图片加载失败'});
+     img.addEventListener('contextmenu',e=>clipboardMenu(e,j));frame.append(img);img.src=src;
+    }
+    bub.append(frame);
    }else{
     const card=el('div','fcard'),icon=el('img','ficon'),info=el('div','finfo');
     icon.alt='';icon.src=base+'/icon/'+j.id;
@@ -537,11 +632,33 @@ async function refresh(forceScroll=false){
    }
    if(!isMe&&mtxt){metaTxtEl=el('span','',mtxt);meta.append(metaTxtEl)}
    if(meta.childNodes.length)wrap.append(meta);
-   chat.append(wrap);
-   domCards.set(j.id,{structSig:`${j.state}|${isText}|${isImg}|${!!j.error}`,subEl,metaTxtEl,isText,isImg});
+   if(chatReady&&isNew){
+    wrap.classList.add('new');
+    wrap.addEventListener('animationend',e=>{if(e.target===wrap)wrap.classList.remove('new')},{once:true});
+   }
+   if(card){
+    card.wrap.replaceWith(wrap);card.entry.querySelector('.time-sep')?.remove();changed=true;
+   }else{
+    card={entry:el('div','msg-entry')};card.entry.append(wrap);added=true;
+   }
+   Object.assign(card,{wrap,structSig:nextStructSig,subEl,metaTxtEl,isText,isImg,timeText:''});
+   domCards.set(j.id,card);
+   }else{
+    if(card.subEl)card.subEl.textContent=jobSubText(j);
+    if(card.metaTxtEl)card.metaTxtEl.textContent=jobMetaText(j,card.isText,card.isImg,!j.outgoing);
+   }
+   const showTime=j.ts&&(!lastTs||j.ts-lastTs>=300),timeText=showTime?fmtTime(j.ts):'';
+   if(card.timeText!==timeText){
+    card.entry.querySelector('.time-sep')?.remove();
+    if(timeText)card.entry.prepend(el('div','time-sep',timeText));
+    card.timeText=timeText;
+   }
+   if(showTime)lastTs=j.ts;
+   const current=chat.children[index];
+   if(current!==card.entry)chat.insertBefore(card.entry,current||null);
   }
-  if(forceScroll||nearBottom||jobs.length>prevCount)chat.scrollTop=chat.scrollHeight;
-  prevCount=jobs.length;
+  chatReady=true;
+  if(forceScroll||((added||changed)&&nearBottom))scrollChatToBottom(chat);
  }catch(e){error(e)}finally{loading=false}
 }
 window.addEventListener('pagehide',()=>navigator.sendBeacon(base+'/leave/__TAB__'));

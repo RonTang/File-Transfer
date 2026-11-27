@@ -6,6 +6,7 @@ import gzip
 import http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -14,10 +15,11 @@ import re
 import secrets
 import shutil
 import socket
+from socketserver import TCPServer
 import tempfile
 import threading
 import time
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 import zipfile
 
 from .config import (
@@ -26,20 +28,25 @@ from .config import (
     BUSY,
     DATA_BLOCK,
     DONE,
+    MAX_ENTRIES,
     MAX_METADATA,
     NO,
     READY,
     WAIT,
+    copy_stream,
     dlog,
     encode_json,
     local_addresses,
     tune_socket,
 )
-from .storage import Transfers, manifest_info
+from .storage import Transfers, check_component, manifest_info, normalize_manifest
 from .transport_webrtc import WebRTCPeer, webrtc_available
 from .tunnel import RemoteBridge
 from .web_ui import PAGE
 from .win_utils import item_icon, save_paste
+
+
+WEB_IO_BLOCK = 32768
 
 
 class TransferServer(ThreadingHTTPServer):
@@ -53,17 +60,26 @@ class TransferServer(ThreadingHTTPServer):
         self.events = queue.Queue()
         self.visitors = {}
         self.pages = {}
-        self.rtc_peers = {}
+        self.rtc_peers: dict[str, WebRTCPeer] = {}
         self.public_ip = ""
-        self._lan_warned = set()
+        self.lan_warned = set()
         self.web_lock = threading.Lock()
         self.requests = set()
         self.stopping = threading.Event()
         self.paste_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clipboard")
         self.paste_cache = None
+        self.drop_cache = None
+        self.desktop_drops = {}
         self.remote = RemoteBridge(self)
         self.nearby = None
+        self.server_name = ""
+        self.server_port = 0
+        # noinspection PyTypeChecker
         super().__init__(("0.0.0.0", port), Handler)
+
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def stage_paste(self, peer, kind, data):
         def work():
@@ -77,6 +93,87 @@ class TransferServer(ThreadingHTTPServer):
 
         self.paste_pool.submit(work)
 
+    def begin_desktop_drop(self, peer, name, folder):
+        check_component(name)
+        with self.web_lock:
+            if len(self.desktop_drops) >= 32:
+                raise ValueError("同时拖入的项目过多，请稍后重试")
+            if self.drop_cache is None:
+                self.drop_cache = tempfile.TemporaryDirectory(prefix="lan-drop-", ignore_cleanup_errors=True)
+            token = secrets.token_urlsafe(24)
+            root = Path(self.drop_cache.name) / token / name
+            root.parent.mkdir()
+            if folder:
+                root.mkdir()
+            else:
+                root.touch()
+            self.desktop_drops[token] = {
+                "peer": peer, "name": name, "folder": bool(folder), "root": root,
+                "uploads": set(), "complete": bool(folder),
+            }
+        url = f"http://127.0.0.1:{self.server_port}{self.prefix}/desktop-drop/{token}"
+        return {"token": token, "url": url}
+
+    def write_desktop_drop(self, token, relative, length, read, directory=False):
+        with self.web_lock:
+            session = self.desktop_drops.get(token)
+        if session is None:
+            raise ValueError("拖放会话不存在或已结束")
+        if length < 0:
+            raise ValueError("拖放文件大小无效")
+        root = session["root"]
+        if session["folder"]:
+            if not relative or len(session["uploads"]) >= MAX_ENTRIES:
+                raise ValueError("拖放路径无效或条目过多")
+            parts = relative.split("/")
+            for part in parts:
+                check_component(part)
+            target = root.joinpath(*parts)
+        else:
+            if relative not in ("", session["name"]) or session["uploads"]:
+                raise ValueError("单个文件的拖放路径无效")
+            target = root
+        if target in session["uploads"]:
+            raise ValueError("拖放清单包含重复文件")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if directory:
+            if not session["folder"] or length:
+                raise ValueError("拖放目录信息无效")
+            target.mkdir()
+        else:
+            if length > shutil.disk_usage(target.parent).free:
+                raise OSError("暂存磁盘空间不足")
+            try:
+                mode = "xb" if session["folder"] else "wb"
+                with target.open(mode) as output:
+                    remaining = length
+                    while remaining:
+                        block = read(min(DATA_BLOCK, remaining))
+                        if not block:
+                            raise ConnectionError("拖放上传中断")
+                        output.write(block)
+                        remaining -= len(block)
+            except Exception:
+                target.unlink(missing_ok=True)
+                raise
+        with self.web_lock:
+            session["uploads"].add(target)
+            if not session["folder"]:
+                session["complete"] = True
+
+    def finish_desktop_drop(self, token):
+        with self.web_lock:
+            session = self.desktop_drops.pop(token, None)
+        if session is None or not session["complete"]:
+            raise ValueError("拖放内容尚未上传完成")
+        return session["peer"], session["root"]
+
+    def cancel_desktop_drop(self, token):
+        with self.web_lock:
+            session = self.desktop_drops.pop(token, None)
+        if session:
+            shutil.rmtree(session["root"].parent, ignore_errors=True)
+
     def server_close(self):
         with self.web_lock:
             rtcs = list(self.rtc_peers.values())
@@ -88,6 +185,8 @@ class TransferServer(ThreadingHTTPServer):
         self.paste_pool.shutdown(wait=True, cancel_futures=True)
         if self.paste_cache:
             self.paste_cache.cleanup()
+        if self.drop_cache:
+            self.drop_cache.cleanup()
 
     def finish_request(self, request, address):
         with self.web_lock:
@@ -163,14 +262,18 @@ class TransferServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    server: TransferServer
+
     protocol_version = "HTTP/1.1"
     timeout = 90
+    close_connection = False
     rbufsize = BLOCK
     wbufsize = BLOCK
 
     def log_message(self, *args):
         pass
 
+    # noinspection PyUnusedLocal
     def send_error(self, code, message=None, explain=None):
         """Always send an exact Content-Length plain response so HTTP/1.1 keep-alive tunnels (cloudflared) never desync."""
         body = (message or f"HTTP {code}").encode("utf-8", "replace")
@@ -231,9 +334,11 @@ class Handler(BaseHTTPRequestHandler):
         elif self.headers.get("Transfer-Encoding"):
             self.close_connection = True
 
+    # noinspection PyPep8Naming
     def do_GET(self):
         self.process("GET")
 
+    # noinspection PyPep8Naming
     def do_POST(self):
         self.process("POST")
 
@@ -260,6 +365,32 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         route = path[len(base):].strip("/")
+        if method == "GET" and route == "health":
+            self.json_reply({"ok": True})
+            return
+        if method == "POST" and route.startswith("desktop-drop/"):
+            if not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                raise PermissionError("桌面拖放接口仅允许本机访问")
+            token = route[len("desktop-drop/"):]
+            params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            relative = params.get("path", [""])[0]
+            length = int(self.headers.get("Content-Length", "-1"))
+            directory = params.get("dir") == ["1"]
+            self.server.write_desktop_drop(token, relative, length, self.rfile.read, directory)
+            self.json_reply({"ok": True}, extra_headers={"Access-Control-Allow-Origin": "*"})
+            return
+        if method == "GET" and route.startswith("desktop-image/"):
+            if not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                raise PermissionError("桌面图片接口仅允许本机访问")
+            peer, sep, item = route[len("desktop-image/"):].partition("/")
+            if not sep:
+                self.send_error(404)
+                return
+            job = self.server.book.get(unquote(peer), item)
+            if not job.path or not job.is_image() or not (job.outgoing or job.state == DONE):
+                raise PermissionError("图片尚未就绪")
+            self.serve_desktop_image(job)
+            return
         home = method == "GET" and not route
         cookies = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
         token = cookies["visitor"].value if "visitor" in cookies else ""
@@ -294,8 +425,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         extra = {"X-Same-Lan": "1"}
                     with self.server.web_lock:
-                        if peer not in self.server._lan_warned:
-                            self.server._lan_warned.add(peer)
+                        if peer not in self.server.lan_warned:
+                            self.server.lan_warned.add(peer)
                             pname = self.server.visitors.get(peer, ("对方设备",))[0]
                             self.server.events.put(("status", f"检测到 {pname} 与本机在同一局域网却使用了远程链接，建议改用本地局域网连接"))
             self.json_reply([j.view() for j in book.list(peer) if not j.outgoing or j.digest], extra_headers=extra)
@@ -310,7 +441,7 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, item_icon("", name, params.get("dir") == ["1"]), "image/png")
         elif method == "POST" and route == "offer":
             data = self.payload()
-            rows = data["rows"]
+            rows = normalize_manifest(data["rows"])
             job = book.incoming(peer, dict(manifest_info(rows), id=data["id"]), "web", rows)
             job.mark_clip(data.get("clip"))
             inline_text = data.get("text")
@@ -343,9 +474,13 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.web_lock:
                 old = self.server.rtc_peers.pop(peer, None)
                 self.server.rtc_peers[peer] = rtc
-            if old:
+            if old is not None:
                 old.close()
-            self.json_reply({"sdp": ans})
+            self.json_reply({"sdp": ans, "diagnostics": rtc.diag_events})
+        elif method == "GET" and route == "webrtc-diagnostics":
+            with self.server.web_lock:
+                rtc = self.server.rtc_peers.get(peer)
+            self.json_reply({"diagnostics": list(rtc.diag_events) if rtc else []})
         elif method == "POST" and route == "webrtc-ice":
             data = self.payload()
             cand = str(data.get("candidate", ""))
@@ -353,7 +488,7 @@ class Handler(BaseHTTPRequestHandler):
                 rtc = self.server.rtc_peers.get(peer)
             if rtc and cand:
                 rtc.add_candidate(cand)
-            self.json_reply({"ok": True})
+            self.json_reply({"ok": True, "diagnostics": list(rtc.diag_events) if rtc else []})
         else:
             action, sep, item = route.partition("/")
             if not sep:
@@ -388,7 +523,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Cache-Control", "private, max-age=300")
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.end_headers()
-                    shutil.copyfileobj(src, self.wfile, BLOCK)
+                    copy_stream(src, self.wfile)
             elif method == "POST" and action == "ack-inline" and job.outgoing:
                 self.drain_body()
                 if job.state in (WAIT, READY) and job.is_auto_accept():
@@ -428,7 +563,7 @@ class Handler(BaseHTTPRequestHandler):
                 dlog("HTTP-UP", f"start single upload name={job.name!r} total={job.total} client={client_ip}")
                 try:
                     with book.stream(job, self.connection):
-                        book.save(job, job.rows, self.rfile.read)
+                        book.save(job, job.rows, lambda size: self.rfile.read(min(size, WEB_IO_BLOCK)))
                 except Exception as exc:
                     dlog("HTTP-UP", f"fail single upload name={job.name!r}: {exc}")
                     book.fail(job, exc)
@@ -453,15 +588,22 @@ class Handler(BaseHTTPRequestHandler):
                 book.open_chunks(job, width, bool(remote_ip))
                 buf = bytearray()
                 rem = length
+                received = 0
                 while rem > 0:
                     job.check()
-                    part = self.rfile.read(min(32768, rem))
+                    part = self.rfile.read(min(WEB_IO_BLOCK, rem))
                     if not part:
                         raise ConnectionError("分片上传中断")
                     buf.extend(part)
                     rem -= len(part)
                     with book.lock:
-                        job.advance(len(part))
+                        if seq not in job.web_chunks:
+                            received += len(part)
+                            previous = job.web_partial.get(seq, 0)
+                            if received > previous:
+                                job.done += received - previous
+                                job.web_partial[seq] = received
+                            job.advance(len(part))
                 book.commit_chunk(job, seq, bytes(buf), streamed=True)
                 self.json_reply({"ok": True})
             elif method == "POST" and action == "upload-finish" and not job.outgoing:
@@ -480,7 +622,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.send_header("Content-Type", self.clip_mime(job))
                         self.send_header("Cache-Control", "no-store")
                         self.end_headers()
-                        shutil.copyfileobj(src, self.wfile, BLOCK)
+                        copy_stream(src, self.wfile)
                 else:
                     book.transition(job, [WAIT, READY], BUSY)
                     with book.stream(job, self.connection):
@@ -493,7 +635,7 @@ class Handler(BaseHTTPRequestHandler):
                     with self.server.web_lock:
                         rtc = self.server.rtc_peers.get(peer)
                     if rtc:
-                        rtc._down_cancel.add(job.id)
+                        rtc.cancel_download(job.id)
                     for _ in range(20):
                         if job.state != BUSY:
                             break
@@ -523,7 +665,7 @@ class Handler(BaseHTTPRequestHandler):
                             self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(job.name, safe='')}")
                             self.send_header("Cache-Control", "no-store")
                             self.end_headers()
-                            shutil.copyfileobj(src, self.wfile, BLOCK)
+                            copy_stream(src, self.wfile)
                             self.wfile.flush()
                             dlog("HTTP-DN", f"re-save name={job.name!r} total={sz} client={client_ip}")
                 else:
@@ -533,6 +675,19 @@ class Handler(BaseHTTPRequestHandler):
                         dlog("HTTP-DN", f"done save name={job.name!r} total={job.total} speed={job.speed()/1e6:.2f} MB/s client={client_ip}")
             else:
                 raise PermissionError("请先确认此传输")
+
+    def serve_desktop_image(self, job):
+        path = Path(job.path)
+        with path.open("rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            self.send_response(200)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Type", self.clip_mime(job))
+            self.send_header("Cache-Control", "private, max-age=300")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            copy_stream(source, self.wfile)
 
     @staticmethod
     def clip_mime(job):
@@ -589,7 +744,7 @@ class Handler(BaseHTTPRequestHandler):
                     pos = start
                     while pos <= end:
                         job.check()
-                        data = src.read(min(DATA_BLOCK, end - pos + 1))
+                        data = src.read(min(WEB_IO_BLOCK, end - pos + 1))
                         if not data:
                             raise ValueError("源文件读取中断")
                         self.wfile.write(data)
@@ -606,7 +761,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 book.fail(job, exc)
 
-    def _build_small_zip(self, job):
+    @staticmethod
+    def _build_small_zip(job):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as archive:
             for (relative, size), path in zip(job.rows, job.sources):
@@ -618,7 +774,7 @@ class Handler(BaseHTTPRequestHandler):
                 if info.file_size != size:
                     raise ValueError("文件大小已改变：" + relative)
                 with path.open("rb") as src, archive.open(info, "w") as dst:
-                    shutil.copyfileobj(src, dst, BLOCK)
+                    copy_stream(src, dst)
         return buf.getvalue()
 
     def download(self, job, copy=False):
@@ -663,7 +819,7 @@ class Handler(BaseHTTPRequestHandler):
                     view = memoryview(small_zip)
                     while sent < length:
                         job.check()
-                        block = view[sent : sent + DATA_BLOCK]
+                        block = view[sent : sent + WEB_IO_BLOCK]
                         self.wfile.write(block)
                         sent += len(block)
                         job.advance(len(block))
@@ -673,7 +829,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     while sent < length:
                         job.check()
-                        block = stream.read(min(DATA_BLOCK, length - sent))
+                        block = stream.read(min(WEB_IO_BLOCK, length - sent))
                         if not block:
                             raise ConnectionError("文件读取中断")
                         self.wfile.write(block)
@@ -688,23 +844,27 @@ class Handler(BaseHTTPRequestHandler):
                 raise
 
     def stream_archive(self, job, chunked):
+        handler = self
+
         class ZipOutput(io.RawIOBase):
-            def writable(sink):
+            # noinspection PyMethodMayBeStatic
+            def writable(self):
                 return True
 
-            def write(sink, data):
+            # noinspection PyMethodMayBeStatic
+            def write(self, block):
                 job.check()
-                if not data:
+                if not block:
                     return 0
                 if chunked:
-                    self.wfile.write(f"{len(data):x}\r\n".encode())
-                self.wfile.write(data)
+                    handler.wfile.write(f"{len(block):x}\r\n".encode())
+                handler.wfile.write(block)
                 if chunked:
-                    self.wfile.write(b"\r\n")
-                job.advance(len(data))
-                return len(data)
+                    handler.wfile.write(b"\r\n")
+                job.advance(len(block))
+                return len(block)
 
-        with io.BufferedWriter(ZipOutput(), buffer_size=BLOCK) as output:
+        with io.BufferedWriter(ZipOutput(), buffer_size=WEB_IO_BLOCK) as output:
             with zipfile.ZipFile(output, "w", zipfile.ZIP_STORED) as archive:
                 for (relative, size), path in zip(job.rows, job.sources):
                     job.check()
@@ -720,7 +880,7 @@ class Handler(BaseHTTPRequestHandler):
                         left = size
                         while left:
                             job.check()
-                            data = source.read(min(DATA_BLOCK, left))
+                            data = source.read(min(WEB_IO_BLOCK, left))
                             if not data:
                                 raise ConnectionError("文件读取中断")
                             target.write(data)

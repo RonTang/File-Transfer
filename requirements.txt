@@ -1,5 +1,2 @@
-cryptography
-Pillow
 qrcode
-tkinterdnd2
-tkwebui
+pypng
