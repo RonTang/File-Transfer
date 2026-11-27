@@ -51,8 +51,8 @@
 需要 64 位 Python 3.10+、Windows 10/11 和 Microsoft Edge WebView2 Runtime（Windows 11 通常已预装）。当前 `pyminiwebview` 从 TestPyPI 安装：
 
 ```powershell
-git clone https://github.com/bvb6417/lan-drop.git
-cd lan-drop
+git clone https://github.com/RonTang/File-Transfer.git
+cd File-Transfer
 python -m pip install --index-url https://test.pypi.org/simple --no-deps pyminiwebview==0.1.10
 python -m pip install -r requirements.txt
 python 文件传输助手.py
@@ -99,6 +99,10 @@ lan-drop/
 - 每台电脑首次运行会在同目录生成 `本机设置/`（含本机身份私钥与已配对设备记录），请勿将自己的 `本机设置/` 目录拷贝给他人或上传到公开仓库。
 - 关闭主机窗口后，本次网页链接与远程隧道立即失效。
 - 首次启动时若 Windows 防火墙弹出提示，在专用网络中允许 Python 通过即可。
+
+## 致谢
+
+感谢 [bvb6417/lan-drop](https://github.com/bvb6417/lan-drop)。本项目的一部分原始代码移植自该项目，并在此基础上进行了大幅修改与扩展。
 
 ## License
 
