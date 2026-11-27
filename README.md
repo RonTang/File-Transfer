@@ -53,7 +53,7 @@
 ```powershell
 git clone https://github.com/RonTang/File-Transfer.git
 cd File-Transfer
-python -m pip install --index-url https://test.pypi.org/simple --no-deps pyminiwebview==0.1.10
+python -m pip install --index-url https://test.pypi.org/simple/ --no-deps pyminiwebview==0.1.12
 python -m pip install -r requirements.txt
 python 文件传输助手.py
 ```
